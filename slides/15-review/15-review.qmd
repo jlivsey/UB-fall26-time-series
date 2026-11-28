@@ -1,0 +1,932 @@
+---
+title: "2026 Time Series"
+author: "15 - Course Review"
+format:
+  revealjs:
+    slide-number: true
+    smaller: false
+    scrollable: true
+    toc: false
+execute:
+  echo: true
+  warning: false
+  message: false
+editor: source
+editor_options:
+  chunk_output_type: console
+---
+
+```{r, echo=FALSE}
+library(fpp3)
+library(astsa)
+theme_set(theme_minimal(base_size = 14))
+set.seed(2026)
+```
+
+## Overview
+
+- One section per lecture deck, in the order we covered them.
+- Each section has a slide of the topics covered, a few slides from the lecture, and a **summary** of the data problems the method is built for.
+- Slides marked **★** are copied from the lecture decks.
+- Two sections at the end: choosing a method for a data problem, and topics you are ready for next.
+
+## Topics we covered {.smaller}
+
+:::: {.columns}
+::: {.column width="50%"}
+- 01 Basics
+- 02 Decomposition
+- 03 Regression
+- 04 ARIMA
+- 05 Estimation, diagnostics and Box-Jenkins
+- 06 Regression with ARIMA errors
+- 07 Smoothing
+- 08 State space models
+:::
+::: {.column width="50%"}
+- 09 Vector autoregression
+- 10 Neural networks
+- 12 Machine learning for forecasting
+- 13 Spectral analysis and filtering
+- 14 Classification and clustering
+- What method for this data problem?
+- Topics you are ready for
+:::
+::::
+
+# 01 Basics
+
+## Topics covered in basics
+
+- A time series is a sequence of measurements taken over time.
+- The sampling frequency (monthly, daily, hourly, 50 Hz) sets the seasonal period $m$.
+- Reading data, converting strings to dates with `lubridate`, and storing series as `ts` or `tsibble` objects.
+- Plotting first: `autoplot()`, `tsbox`, facets for series on different scales.
+
+## ★ Types of time series {.smaller}
+
+-   Economics and Finance: GDP, stock prices, exchange rates
+-   Official Statistics: Census data, annual survey data
+-   Engineering: Signal processing
+-   Business: Sales figures, production numbers, inventories
+-   Demographic data: Population sizes
+-   Natural Sciences: Astronomical data, seismic events
+-   Environment: Temperature, precipitation, particulate matter
+-   High frequency data: Medical imaging, wearables
+
+## ★ Sampling Frequency
+
+| Data     | Minute | Hour | Day   | Week   | Year     |
+|----------|--------|------|-------|--------|----------|
+| Quarters |        |      |       |        | 4        |
+| Months   |        |      |       |        | 12       |
+| Weeks    |        |      |       |        | 52.18    |
+| Days     |        |      |       | 7      | 365.25   |
+| Hours    |        |      | 24    | 168    | 8766     |
+| Minutes  |        | 60   | 1440  | 10080  | 525960   |
+| Seconds  | 60     | 3600 | 86400 | 604800 | 31557600 |
+
+## Summary of basics
+
+- Know the sampling frequency: it fixes $m$, and non-integer periods (52.18 weeks a year) cause trouble later.
+- Get the dates right: gaps, duplicates and time zones break every model that follows.
+- Plot before modeling: trend, seasonality, outliers and changes in variance show up in a time plot.
+
+# 02 Decomposition
+
+## Topics covered in decomposition
+
+- Adjustments: calendar, trading day, population and inflation. Transformations: log and Box-Cox.
+- Patterns: trend, seasonal and cyclic. Seasonal plots, month plots and lag plots.
+- Autocovariance, the ACF and weak stationarity.
+- Linear filters: moving averages, Henderson trend filters and kernel smoothing.
+
+## ★ Seasonal
+
+A seasonal pattern occurs when a time series is affected by seasonal factors such as the time of the year or the day of the week. Seasonality is always of a fixed and known period. The monthly sales of antidiabetic drugs (Figure 2.2) shows seasonality which is induced partly by the change in the cost of the drugs at the end of the calendar year.
+
+## ★ Cyclic
+
+A cycle occurs when the data exhibit rises and falls that are not of a fixed frequency. These fluctuations are usually due to economic conditions, and are often related to the "business cycle". The duration of these fluctuations is usually at least 2 years.
+
+## ★ Linear Filter
+
+This method is useful in discovering certain traits in a time series, such as long-term trend and seasonal components.
+
+$$
+m_t =
+\sum_{j = -k}^{k} a_j x_{t-j}
+$$
+
+## ★ Example linear filter
+
+```{r}
+#| fig-height: 3.6
+wgts = c(.5, rep(1,11), .5)/12
+soif = stats::filter(soi, sides=2, filter=wgts)
+tsplot(soi, col=4)
+lines(soif, lwd=2, col=6)
+par(fig = c(.75, 1, .75, 1), new = TRUE) # the insert
+nwgts = c(rep(0,20), wgts, rep(0,20))
+plot(nwgts, type="l", ylim = c(-.02,.1), xaxt='n', yaxt='n', ann=FALSE)
+```
+
+## Summary of decomposition
+
+- Remove known effects first: compare sales after inflation, rates per capita, counts per trading day.
+- Extract a trend or seasonally adjusted series for reporting (unemployment, retail sales).
+- Use the ACF and lag plots to see whether the past carries information about the future at all.
+
+# 03 Regression
+
+## Topics covered in regression
+
+- Multiple linear regression with time series inputs, and the assumptions on the errors.
+- Lagged regression: cross-correlation, lag plots and prewhitening (SOI and recruitment).
+- Useful predictors: trend, seasonal dummies, interventions, trading day, holidays, distributed lags and Fourier terms.
+- Building a model one step at a time and letting the residuals choose the next predictor (Victorian electricity).
+
+## ★ Multiple Linear Regression {.smaller}
+
+Time series regression models postulate a linear relationship between the average level of a response (output) varaible $y_t$ and a bunch (say $p$) of predictor (input) variables $\textbf{x}_t = (x_{t,1}, \ldots, x_{t,p})$ for each time point $t$.
+
+$$y_t = \beta_0 + \beta_1 x_{t,1} + \beta_2 x_{t,2} + \cdots + \beta_k x_{t,p} + \epsilon_t$$
+
+Simplest case is 'simple linear regression' with $p = 1$. The input variables could be simple functions of time e.g. $x_{t,1} = t$ for fitting a 'Linear Trend' or $x_{t,1} = t, x_{t,2} = t^2$ for fitting a 'Quadratic Trend' or $x_{t,1} = A\cos(\theta t + \eta)$ for a periodic mean or $x_t$ could simply be other contemporaneous time series or lags of contemporaneous time series.
+
+## ★ Choosing predictors: a checklist {.smaller}
+
+::: {style="font-size: 75%"}
+
+| Predictor | Captures | Use when | Watch out for |
+|---|---|---|---|
+| Linear / polynomial trend | steady or curved drift | residuals drift or curve | polynomial extrapolation explodes |
+| Seasonal dummies | any seasonal shape | short periods ($m \le 12$) | $m-1$ parameters; the dummy trap |
+| Fourier terms | smooth seasonality | long periods, e.g. weekly or daily data | choose $K$ by AICc/CV |
+| Category indicator | group differences (weekday, region) | residuals differ by group | $k$ levels need $k-1$ dummies |
+| Intervention (step / pulse / ramp) | level shifts, outliers | there is an **external** reason and date | data snooping |
+| Holiday / moving event | calendar effects | Easter, Ramadan, trading days | needs the exact dates |
+| Nonlinear terms ($x^2$, piecewise) | curved relationships | scatterplot is curved | interpret as a curve, not slopes |
+| Lags of $x$ / of $y$ | delayed effects, persistence | CCF, residual ACF | exogeneity; the lag order |
+:::
+
+## Summary of regression
+
+- Use regression when an input acts with a delay: rainfall and river flow, advertising and sales, SOI and fish recruitment.
+- Calendar effects, holidays and policy changes with a known date.
+- Every predictor must be known at forecast time. If the residuals are still autocorrelated, move to regression with ARIMA errors (06).
+
+# 04 ARIMA
+
+## Topics covered in ARIMA
+
+- Stationarity, and differencing to reach it: first, second and seasonal differences.
+- AR($p$), MA($q$) and ARMA($p,q$) models; causality, invertibility and parameter redundancy.
+- The Wold ($\psi$-weight) representation and the moments it gives.
+- ACF and PACF signatures, the Durbin-Levinson and innovations algorithms.
+
+## ★ Differencing
+
+-   Differencing helps to **stabilize the mean**.
+-   The differenced series is the change between each observation in the original series: $\Delta y_t = y_t - y_{t-1}$.
+-   The differenced series will have only $T-1$ values since it is not possible to calculate a difference for the first observation.
+
+## ★ Seasonal differencing
+
+A **seasonal difference** is the difference between an observation and the corresponding observation from the previous year.
+$$
+ \Delta_m y_t = y_t - y_{t-m}
+$$
+where $m=$ number of seasons.
+
+-   For monthly data $m=12$.
+-   For quarterly data $m=4$.
+-   Seasonally differenced series will have $T-m$ obs.
+
+## ★ ARMA(p, q) models {.smaller}
+
+**Definition:** A time series $X_t$ arising as a solution to the mechanistic model
+
+$$
+X_t = \alpha + \phi_1 X_{t-1} + \cdots + \phi_p X_{t-p} + \theta_1 Z_{t-1} + \cdots + \theta_q Z_{t-q} + Z_t
+$$
+
+with $p$ the order of the AR part, and $q$ the order of the MA part. It is understood that the AR and the MA polynomials have no common root.
+
+The compact form of the model is
+
+$$
+\phi(B)X_t = \theta(B) Z_t
+$$
+
+where $\phi(B)$ and $\theta(B)$ are the autoregressive and moving average polynomials, respectively.
+
+## Summary of ARIMA
+
+- Use ARIMA for one series with short-term dependence: this month looks like last month, plus noise.
+- Series that wander without a fixed mean (prices, levels) become stationary after differencing.
+- No predictors needed. The ACF and PACF tell you which orders to try.
+
+# 05 Estimation, diagnostics and Box-Jenkins
+
+## Topics covered in estimation and Box-Jenkins
+
+- Estimation: method of moments (Yule-Walker), OLS and the Gaussian likelihood. AIC, AICc and BIC.
+- Diagnostics: residual ACF and the Ljung-Box test.
+- SARIMA$(p,d,q)(P,D,Q)_m$, the Box-Jenkins loop, and `auto.arima()` (Hyndman-Khandakar).
+- Cross-validation for time series: rolling origin, `tsCV()`, $h$-block CV and the block bootstrap.
+
+## ★ The Box-Jenkins loop
+
+A four-stage, iterative procedure:
+
+1. **Identification**: plot the data, transform/difference to reach stationarity, read the ACF/PACF for candidate orders
+2. **Estimation**: fit the candidate model(s) by (Gaussian) maximum likelihood
+3. **Diagnostic checking**: are the residuals white noise? If not, go back to step 1
+4. **Use the model**: forecast, or compare against other adequate candidates
+
+## ★ Step 1: ACF/PACF behavior (extending our earlier table) {.smaller}
+
+| | non-seasonal AR($p$) | non-seasonal MA($q$) | seasonal AR($P$) | seasonal MA($Q$) |
+|---|---|---|---|---|
+| **ACF** | tails off | cuts off after lag $q$ | tails off at lags $m, 2m, \ldots$ | cuts off after lag $Qm$ |
+| **PACF** | cuts off after lag $p$ | tails off | cuts off after lag $Pm$ | tails off at lags $m, 2m, \ldots$ |
+
+- In practice real series are messier than this table, so treat it as a starting point for candidate models, not a verdict
+
+## ★ Time-series-appropriate alternative 1: rolling-origin CV {.smaller}
+
+Also called walk-forward validation, or evaluation on a rolling forecasting origin:
+
+- Fit on $y_1, \ldots, y_t$, forecast $y_{t+h}$, record the error
+- Advance the origin $t \to t+1$ (or by a step size), refit, repeat
+- Either an **expanding window** (training set grows) or a **sliding window** (training set has fixed length). Expanding is more common and is what `tsCV()` does
+
+This is the direct time-series analog of leave-one-out CV, just constrained to only ever predict forward.
+
+## Summary of estimation and Box-Jenkins
+
+- The workflow fits a single seasonal series with several years of monthly or quarterly data: retail sales, hospital admissions, housing starts, flu mortality.
+- When you must defend the model: diagnostics and AICc give a documented reason for each choice.
+- The validation ideas (rolling origin, never shuffle) apply to every forecasting method in the course.
+
+# 06 Regression with ARIMA errors
+
+## Topics covered in regARIMA
+
+- Regression where the errors follow an ARMA model instead of white noise.
+- The GLS estimator $\widehat\beta = (Z'\Gamma^{-1}Z)^{-1}Z'\Gamma^{-1}y$.
+- The procedure: OLS, identify the residual ARMA, refit, check the residuals.
+- Applications: US consumption and income, and electricity demand forecasts with temperature.
+
+## ★ regARIMA {.smaller}
+
+- We have discussed the <ins>classical regression</ins> model with uncorrelated errors
+
+$$ y_t = \beta_0 + \beta_1 x_{1, t} + \cdots + \beta_r x_{r, t} + \epsilon_t $$
+
+- Consider not the regression model where the error term, $x_t$ has some ACVF
+function $\gamma(h)$
+
+$$ y_t = \sum_{j=1}^{r}\beta_j z_{t, j} + x_t $$
+
+## ★ Overall proceedure
+
+1. Run OLS acting as if the errors are uncorrelated
+1. Identify ARMA model(s) for the residuals
+1. Run WLS (or MLE) on the regression model with ACVF of specified model
+1. Inspect residuals of regARIMA model for whiteness, adjust if needed
+
+## Summary of regARIMA
+
+- Use regARIMA when there are predictors and the residuals are autocorrelated: electricity demand with temperature, sales with prices and holidays, mortality with pollution.
+- It gives correct standard errors for the effects and better forecasts than OLS.
+- You need future values of the predictors: known in advance (calendar), forecast (weather), or scenarios.
+
+# 07 Smoothing
+
+## Topics covered in smoothing
+
+- Smoothing splines, and filling missing values with `na.spline()`.
+- Simple exponential smoothing: weighted average and component forms; $\alpha$ and $\ell_0$ chosen by minimizing SSE.
+- Holt's linear trend, damped trend, and additive and multiplicative Holt-Winters.
+- Forecasts and prediction intervals, and when ETS or ARIMA tends to win.
+
+## ★ Component Form
+
+- For simple exponential smoothing, the only component included is the level $\ell_t$
+
+$$
+\begin{align*}
+  \text{Forecast equation}  && \hat{y}_{t+h|t} & = \ell_{t}\\
+  \text{Smoothing equation} && \ell_{t}        & = \alpha y_{t} + (1 - \alpha)\ell_{t-1},
+\end{align*}
+$$
+
+## ★ Holt's linear trend method {.smaller}
+
+- This method involves a forecast equation and two smoothing equations (one for the level and one for the trend)
+
+$$
+\begin{align*}
+  \text{Forecast equation}&& \hat{y}_{t+h|t} &= \ell_{t} + hb_{t} \\
+  \text{Level equation}   && \ell_{t} &= \alpha y_{t} + (1 - \alpha)(\ell_{t-1} + b_{t-1})\\
+  \text{Trend equation}   && b_{t}    &= \beta^*(\ell_{t} - \ell_{t-1}) + (1 -\beta^*)b_{t-1},
+\end{align*}
+$$
+
+- $\ell_t$  denotes an estimate of the level of the series at time t
+
+- $b_t$ denotes an estimate of the trend (slope) of the series at time t.
+
+- $\alpha$ is the smoothing parameter
+
+- $\beta^*$ smoothing parameter for the trend
+
+## Summary of smoothing
+
+- ETS suits many series that must be forecast quickly: thousands of products, stores or sensors.
+- Short series, where there is too little history to identify ARMA orders.
+- An audience that wants the forecast explained as level, trend and season. Damp the trend for long horizons.
+
+# 08 State space models
+
+## Topics covered in state space
+
+- A state equation for an unobserved state and an observation equation for the data.
+- The Kalman filter (predict, innovation, update), the smoother, and the likelihood from the innovations.
+- Local level, local linear trend and structural (trend plus seasonal) models.
+- Applications: global temperature, missing data, the unemployment rate, and tracking Hurricane Katrina.
+
+## ★ State Space model with covariates
+
+- Assume we have an $r$-dimensional vector of covariates $\{ u_t \}$.
+
+State Equation: p-dimensional
+$$
+x_t = \Phi x_{t-1} + \Upsilon u_t + w_t
+$$
+
+Observation Equation: q-dimensional
+$$
+y_t = A_t x_t + \Gamma u_t + v_t
+$$
+
+## ★ Step 3: Update (measurement update) {.smaller}
+
+$$
+K_t = P_t^{t-1} A_t' \Sigma_t^{-1}
+$$
+$$
+x_t^{t} = x_t^{t-1} + K_t \epsilon_t
+\qquad\qquad
+P_t^{t} = (I - K_t A_t)P_t^{t-1}
+$$
+
+- $K_t$ is the **Kalman gain**: it converts the innovation into a correction of the
+  state estimate.
+
+- Intuition: $K_t$ is large when the prior prediction is very uncertain (large
+  $P_t^{t-1}$) relative to the observation noise ($R$), so we trust the new data more,
+  and small in the opposite case, so we trust the model more.
+
+- Loop back to Step 1 for time $t+1$, using $x_t^t, P_t^t$ as the new starting point.
+
+## Summary of state space
+
+- Use a state space model when a latent signal is seen through noisy instruments: temperature, an unemployment level, a position from GPS.
+- Missing or irregular observations: the filter skips the update and the smoother fills the gap with an interval.
+- Several noisy measures of one signal, or estimates that must update as each observation arrives.
+
+# 09 Vector autoregression
+
+## Topics covered in VAR
+
+- Cross-correlation between series, and prewhitening before reading it.
+- The VAR($p$) model, stationarity, estimation, order selection and diagnostics.
+- Granger causality and orthogonal impulse responses.
+- Applications: LA mortality with temperature and particulates; US inflation, unemployment and interest rates.
+
+## ★ Vector Autoregression (VAR) {.smaller}
+
+**Definition 1.3:** Vector autoregression time series of order $p$ (VAR($p$)) and dimension $d$ (with zero mean) satisfies the equation
+$$
+\mathbf{X}_t = \Phi_1 \mathbf{X}_{t-1} + \ldots + \Phi_p \mathbf{X}_{t-p} + \mathbf{Z}_t,
+$$
+where $\Phi_k$, $k=1,\ldots,p$, are $p$ matrices of dimension $d\times d$, and $\{\mathbf{Z}_t\} \sim \mbox{WN}(0,\Sigma_{\mathbf Z})$. By using the backshift $B$ notation the model is also written as
+$$
+\Phi(B)\mathbf{X}_t = \mathbf{Z}_t,
+\qquad
+\Phi(z) = I_d  - \Phi_1 z - \ldots - \Phi_p z^p .
+$$
+
+## ★ When to use a VAR {.smaller}
+
+- **The other series lead the one you care about.** Check Granger causality first. In
+  the simulation and in LA mortality, this is exactly where the VAR won.
+
+- **The interactions are the question.** Impulse responses and Granger tests answer
+  questions such as "what happens to unemployment after a rate hike?", which marginal
+  models can't ask.
+
+- **The system is reasonably stationary and stable** over the estimation window, or
+  has been made so (differencing, trends, `type = "both"`).
+
+- **You need joint forecasts.** Example: scenario analysis where the variables must
+  move together consistently.
+
+## Summary of VAR
+
+- Use a VAR for a few series that influence each other, such as a leading indicator (pollution and mortality).
+- Questions about how a shock moves through a system (a rate increase and unemployment).
+- Keep it small: the number of parameters grows as $pd^2$. Always compare with univariate models.
+
+# 10 Neural networks
+
+## Topics covered in neural networks
+
+- Feed-forward networks: inputs, hidden layer, activation functions (sigmoid, ReLU).
+- Neural network autoregression NNAR($p,k$) and seasonal NNAR($p,P,k$)$_m$.
+- Prediction intervals by simulation; the sunspot example and holdout forecasts.
+- Recurrent networks and LSTM (cell state and gates), fit with Keras in R.
+
+## ★ Neural network autoregression
+
+- With time series data, lagged values of the time series can be used as inputs to a neural network
+    * just as we used lagged values in a AR(p) model
+- This is called a neural network autoregression or _NNAR_
+
+## ★ NNAR {.smaller}
+
+- To start, we only consider feed-forward networks with one hidden layer
+    * use the notation NNAR(p, k) to indicate there are p lagged inputs and k nodes in the hidden layer
+    * For example, a NNAR(9,5) model is a neural network with the last nine observations $y_{t-1}, \ldots, y_{t-9}$ used as inputs for forecasting the output $y_t$ and with five neurons in the hidden layer.
+- A NNAR(p, 0) model is equivalent to an ARIMA(p, 0, 0) model, but without the restrictions on the parameters to ensure stationarity.
+
+## Summary of neural networks
+
+- NNAR suits one long series with nonlinear dynamics, such as asymmetric cycles: sunspots, predator and prey populations.
+- NNAR($p$, 0) is an AR($p$), so the linear model is always the baseline to beat.
+- LSTMs need much more data than a single short series provides: long sequences, or many series.
+
+# 12 Machine learning for forecasting
+
+## Topics covered in machine learning {.smaller}
+
+- Forecasting as a table: lag, rolling and calendar features; known and unknown inputs; leakage.
+- Regression trees, random forests, and gradient boosting (XGBoost).
+- Time-ordered validation and tuning; trees cannot extrapolate trends; direct and recursive multi-step forecasts.
+- Intervals, interpretation, global models, attention and Transformers.
+
+## ★ Key Idea: forecasting as a table {.smaller}
+
+A normal machine-learning model wants a **table**: one row per example, columns of inputs, and one column to predict.
+
+A time series is not a table. But we can *make* it one:
+
+| Row (day) | Demand yesterday | Demand 7 days ago | Temp yesterday | Day of week | **Demand today (target)** |
+|---|---|---|---|---|---|
+| Mon | 210 | 205 | 25 | Mon | **224** |
+| Tue | 224 | 211 | 29 | Tue | **231** |
+| ... | ... | ... | ... | ... | ... |
+
+- Each row says: "given what we knew *before* today, what happened today?"
+- Once it is a table, **any** regression method can be used: linear regression, trees, neural nets.
+- This is the same "lag" idea as an AR model, just not limited to straight lines.
+
+## ★ What trees cannot do
+
+A tree predicts by **averaging past values it has already seen**. So it can never predict a number outside the range of its training data, and it cannot keep following a trend.
+
+If a series grows steadily, a tree trained on the early years will predict "about the largest thing I have seen" forever.
+
+- ARIMA and ETS can continue a trend.
+- Trees need help: model *changes* instead of *levels*, or combine them with a simple trend model.
+
+## ★ Time-ordered folds
+
+```{r}
+#| echo: false
+#| fig-height: 3.8
+tibble(fold = rep(1:3, each = 12), t = rep(1:12, 3),
+       role = c(rep(c("train", "test", "unused"), c(3, 3, 6)),
+                rep(c("train", "test", "unused"), c(6, 3, 3)),
+                rep(c("train", "test", "unused"), c(9, 3, 0)))) |>
+  ggplot(aes(t, factor(fold), fill = role)) + geom_tile(colour = "white") +
+  scale_fill_manual(values = c(train = "#2a78d6", test = "#eb6834", unused = "grey90")) +
+  labs(x = "Time", y = "Fold", fill = NULL)
+```
+
+Each fold trains on the past and tests on the block that follows.
+
+## Summary of machine learning
+
+- Trees on lag features suit demand that depends on weather, hour, holidays and their interactions (electricity, bike rentals).
+- Many related series: one global model learns patterns shared across stores, products or sensors.
+- Difference trending series first, build features from the past only, and validate in time order.
+
+# 13 Spectral analysis and filtering
+
+## Topics covered in spectral analysis
+
+- Cycles and frequency, aliasing, and the periodogram as a regression on sines and cosines (the FFT).
+- The spectral density, ARMA spectra, and spectral ANOVA.
+- Smooth estimates from a fitted AR model with `spec.ar()`.
+- Frequency response of a filter; case studies with sound, fMRI and a wearable on a runner.
+
+## ★ Models are filters of white noise
+
+A causal ARMA model is a one-sided filter applied to white noise:
+
+$$
+x_t = \sum_{j=0}^{\infty} \psi_j\, w_{t-j}, \qquad \psi(z) = \frac{\theta(z)}{\phi(z)} .
+$$
+
+- MA($q$): a filter with $q+1$ weights.
+- AR(1): $\psi_j = \phi^j$, an infinite filter with geometric weights.
+- Exponential smoothing uses the same geometric weights, applied to the data instead of the noise.
+
+## ★ The spectral density {.smaller}
+
+If $\sum_h |\gamma(h)| < \infty$, then $dF(\omega) = f(\omega)\,d\omega$ and
+
+$$
+f(\omega) = \sum_{h=-\infty}^{\infty}\gamma(h)\,e^{-2\pi i\omega h},
+$$
+$$
+\gamma(h) = \int_{-1/2}^{1/2} e^{2\pi i\omega h} f(\omega)\,d\omega .
+$$
+
+- $\gamma(h)$ and $f(\omega)$ are a Fourier transform pair. They hold the same information, one by lag and one by cycle.
+- Stationary ARMA models satisfy the summability condition.
+
+## ★ Filtering multiplies the spectrum by $|A|^2$
+
+$$
+f_y(\omega) = |A(\omega)|^2 f_x(\omega)
+$$
+
+- A frequency-by-frequency version of $\text{var}(aX) = a^2\,\text{var}(X)$.
+- Where $|A(\omega)|^2$ is near 0, the filter removes that cycle. Where it is large, the filter boosts it.
+
+## Summary of spectral analysis
+
+- Use the spectrum to find which periods carry the variance: the El Niño cycle in SOI, the stimulus in fMRI, the step rate of a runner.
+- High-frequency signals (sound, vibration, wearables), where a time plot shows little.
+- Understanding what a filter keeps and removes, and building frequency features for classification.
+
+# 14 Classification and clustering
+
+## Topics covered in classification and clustering
+
+- Cutting recordings into windows and computing features, including spectral ones.
+- Classification: multinomial logistic regression, random forests, and 1-NN with Euclidean distance or DTW; splitting by person; confusion matrix and $F_1$.
+- Clustering: k-means, hierarchical clustering and Gaussian mixtures.
+- Choosing $k$ with the silhouette, elbow, gap statistic and BIC; ARI and bootstrap stability.
+
+## ★ Labeled versus unlabeled
+
+| | Classification | Clustering |
+|---|---|---|
+| Data | windows and labels | windows only |
+| Number of groups | fixed by the labels | chosen by us ($k$) |
+| What counts as "similar" | learned from the labels | set by our features and distance |
+| How we judge it | accuracy on held-out labels | internal scores, or compare to labels afterward |
+
+## ★ Classification and clustering {.smaller}
+
+| | Classification | Clustering |
+|---|---|---|
+| Methods here | logistic regression, random forest, 1-NN with DTW | k-means, hierarchical, Gaussian mixture |
+| Key choice | features or distance, and a split by person | features, distance and $k$ |
+| Scored by | accuracy, $F_1$ on new people | silhouette, BIC; ARI if labels exist |
+| On this data | 83% (logistic) to 90% (DTW 1-NN) correct on new people | three clear groups out of six activities |
+
+## Summary of classification and clustering
+
+- Classification: activity recognition, ECG rhythm, machine fault or normal. Test on new subjects.
+- Clustering: grouping customers, patients or stores by behavior to explore the data.
+- Clusters follow the features and distance you choose, and sometimes there are no real groups.
+
+# What method for this data problem?
+
+## Questions to ask first {.smaller}
+
+1. **Task:** forecast, fill gaps, classify or cluster?
+2. **Horizon:** how far ahead, and how often is the forecast made?
+3. **Validation:** expanding or sliding window, and how many origins?
+4. **Transformations:** log or Box-Cox, differencing, calendar or population adjustment?
+5. **Features and covariates:** which ones will be known at forecast time?
+6. **Baseline:** naive or seasonal naive.
+
+## Expanding versus sliding windows
+
+```{r}
+#| echo: false
+#| fig-height: 3.6
+#| fig-width: 10
+win <- expand_grid(scheme = c("Expanding window", "Sliding window"), fold = 1:4, t = 1:14) |>
+  mutate(end = 6 + 2 * (fold - 1),
+         start = if_else(scheme == "Expanding window", 1, 1 + 2 * (fold - 1)),
+         role = case_when(t >= start & t <= end ~ "train",
+                          t > end & t <= end + 2 ~ "test",
+                          TRUE ~ "unused"))
+ggplot(win, aes(t, factor(fold), fill = role)) + geom_tile(colour = "white") +
+  facet_wrap(~ scheme) +
+  scale_fill_manual(values = c(train = "#2a78d6", test = "#eb6834", unused = "grey90")) +
+  labs(x = "Time", y = "Fold", fill = NULL)
+```
+
+Expanding uses all the history. Sliding drops old data, which helps when the process has changed.
+
+## Problem 1: emergency department visits
+
+A hospital has 10 years of **monthly** emergency department visit counts. Staffing budgets are set once a year, so it needs a forecast of each month of next year, with intervals.
+
+What would you try first?
+
+## Answer 1: emergency department visits {.smaller}
+
+- **First try:** ETS and seasonal ARIMA on log visits. Baseline: seasonal naive.
+- **Horizon and validation:** $h = 1, \ldots, 12$. Expanding window, with origins over the last three years.
+- **Transformations:** divide by the number of days in the month (calendar adjustment); log if the seasonal swing grows with the level.
+- **Covariates:** usually none. Add an intervention dummy if 2020 is in the data.
+- **Why:** one series, monthly seasonality, a long horizon, and a need for intervals.
+
+## Problem 2: day-ahead electricity demand
+
+A utility has 3 years of **hourly** demand for its region and a temperature forecast for tomorrow. Every day at noon it must forecast all 24 hours of the next day.
+
+What would you try first?
+
+## Answer 2: day-ahead electricity demand {.smaller}
+
+- **First try:** gradient boosting or a random forest on lag features, compared with regression with ARIMA errors using Fourier terms for the daily and weekly cycles.
+- **Horizon and validation:** 12 to 35 hours ahead. Expanding window with daily origins over the last full year, so every season is tested.
+- **Features:** at noon, demand for the target hour is known only 36 or more hours back, so use lags of 48 and 168 hours, not 24.
+- **Covariates:** temperature (nonlinear: heating and cooling), hour, day of week, holidays. Test with forecast temperature, since the observed value will not exist yet.
+- **Baseline:** the same hour one week earlier (seasonal naive with $m = 168$).
+
+## Problem 3: sales for many products
+
+A retailer sells 800 products in 50 stores: 40,000 **daily** series with 4 years of history, plus planned promotions and prices. It needs forecasts 28 days ahead for ordering.
+
+What would you try first?
+
+## Answer 3: sales for many products {.smaller}
+
+- **First try:** one global gradient-boosted model on lag and rolling features, with day of week, holidays, price, promotion, and store and product descriptors.
+- **Horizon and validation:** 28 days. Cut all series at the same date; several origins, expanding window.
+- **Transformations:** scale each series by its own mean, or model $\log(1 + y)$. Many products have days with zero sales.
+- **Covariates:** promotions and prices are planned, so they are known in advance. Weather is not.
+- **Baseline:** seasonal naive (same weekday last week) and ETS for each series.
+
+## Problem 4: inflation, unemployment and interest rates
+
+An analyst has **quarterly** inflation, unemployment and the policy interest rate since 1960. Two questions: how do inflation and unemployment respond over two years to a rate increase, and what are the joint forecasts?
+
+What would you try first?
+
+## Answer 4: inflation, unemployment and interest rates {.smaller}
+
+- **First try:** a VAR on stationary versions of the series (differences or growth rates), with the order chosen by AIC and BIC and checked with residual diagnostics.
+- **The questions:** Granger causality tests, and orthogonal impulse responses to a rate shock. The ordering of the variables is an assumption: state it.
+- **Horizon and validation:** 1 to 8 quarters. A sliding window, since policy regimes and the zero lower bound change the dynamics.
+- **Baseline:** a univariate ARIMA for each series.
+- **Watch:** if the levels move together over the long run, see cointegration in the next section.
+
+## Problem 5: a noisy air quality sensor
+
+A low-cost sensor reports PM2.5 every **hour**. Its readings are noisy and it goes offline for up to a day at a time. A reference monitor nearby measures the same pollutant with much less noise.
+
+The goal is an hourly estimate of the true level, with uncertainty, including the gaps.
+
+## Answer 5: a noisy air quality sensor {.smaller}
+
+- **First try:** a state space model. The state is the true (log) pollution level, for example a local level or an AR(1). Two observation equations: the sensor with large noise and the monitor with small noise.
+- **Gaps:** for missing hours, drop that row of the observation equation ($A_t = 0$). The Kalman smoother fills the gap with an interval.
+- **Transformations:** log, since pollution is positive and skewed.
+- **Covariates:** wind speed and temperature in the state equation through $\Upsilon u_t$.
+- **Validation:** hide hours you have, and check how well the smoother recovers them.
+
+## Problem 6: weekly flu visits
+
+A health department has 15 years of **weekly** counts of influenza-like illness visits. During flu season it wants forecasts 1 to 4 weeks ahead, every week. In 2020 and 2021 there was almost no flu.
+
+What would you try first?
+
+## Answer 6: weekly flu visits {.smaller}
+
+- **First try:** regression with ARIMA errors on log counts, with Fourier terms for the annual cycle. A 52-week seasonal ARIMA or ETS is awkward, and the year is 52.18 weeks, not an integer.
+- **Horizon and validation:** 1 to 4 weeks. Weekly origins, scored only in flu season.
+- **2020 and 2021:** drop those seasons from training, or add intervention dummies, or use a sliding window that starts after them.
+- **Covariates:** none needed at first. Lab test positivity could be added if it is reported in time.
+- **Baselines:** last week's value (naive), and NNAR or boosting on lags if epidemic growth is clearly nonlinear.
+
+## Problem 7: vibration on a pump
+
+An accelerometer on an industrial pump records vibration at **1,000 Hz**. The shaft turns 30 times per second. Engineers want to know what drives the vibration, and to see when a bearing starts to wear.
+
+What would you try first?
+
+## Answer 7: vibration on a pump {.smaller}
+
+- **First try:** the periodogram and an AR spectrum of short windows. Peaks at 30 Hz and its multiples (60, 90 Hz) come from the rotation. New peaks elsewhere point to a fault.
+- **Over time:** compute the spectrum window by window and track the power in frequency bands, as with the notes of the guitar intro.
+- **Filtering:** remove the rotation frequency with a filter and check what it keeps with $|A(\omega)|^2$.
+- **Sampling:** at 1,000 Hz we see frequencies up to 500 Hz. Faster vibration aliases to lower frequencies.
+- **Later:** if failures are labeled, the band powers become features for a classifier.
+
+## Problem 8: detecting atrial fibrillation
+
+A smartwatch study recorded heart rhythm from 400 people. Cardiologists labeled 30-second windows as **atrial fibrillation (AFib)** or normal. About 3% of the windows are AFib. The goal is to flag AFib for new users.
+
+What would you try first?
+
+## Answer 8: detecting atrial fibrillation {.smaller}
+
+- **First try:** features for each window (mean heart rate, variability of beat-to-beat intervals, spectral band powers), then a random forest. Logistic regression as the baseline.
+- **Validation:** split training and test sets **by person**, never by window.
+- **Scoring:** recall, precision and $F_1$ for AFib. A model that always says "normal" is 97% accurate and useless.
+- **Imbalance:** class weights, or move the decision threshold to trade precision for recall.
+- **Also try:** 1-NN with DTW on the beat-interval series, since rhythms can be out of step.
+
+## Problem 9: grouping households by usage
+
+An electricity provider has 2 years of **hourly** use for 5,000 households, with no labels. Marketing wants groups of households with similar usage patterns to design time-of-use plans.
+
+What would you try first?
+
+## Answer 9: grouping households by usage {.smaller}
+
+- **First try:** features for each household (the average daily profile divided by the household's mean, the weekend to weekday ratio, the summer to winter ratio), scaled, then k-means. Hierarchical clustering on a sample to see the structure.
+- **Choosing $k$:** silhouette, elbow and gap statistic, then bootstrap stability. There may be no clear $k$.
+- **Size or shape:** dividing by the mean groups households by *when* they use power, not *how much*. Pick based on the question.
+- **Distance:** use Euclidean on the profiles, not DTW. For time-of-use plans, the time of day is the point, so a shift should count as a difference.
+- **Check:** describe each cluster's profile and ask whether a plan could be built around it.
+
+# Topics you are ready for
+
+## Overview of this section
+
+Each slide is one topic we did not cover. For each:
+
+- **What it is**, and the data problems it answers.
+- **Builds on:** the lectures it extends.
+- **What changes:** the adaptation needed.
+- **In R:** where to start.
+
+## Change point detection {.smaller}
+
+Find the times when the mean, variance or trend of a series changes: a new policy, a new sensor, a change in a patient's condition.
+
+- **Builds on:** intervention (step) variables in regression (03). There the break date was known.
+- **What changes:** search over all possible dates. Methods add a penalty for each break, like AIC or BIC, so the data cannot be split into too many pieces. Binary segmentation and PELT do the search quickly.
+- **Watch:** autocorrelation can look like a change. Fit an ARMA model and test the residuals, or allow for the dependence.
+- **In R:** `changepoint::cpt.mean()`, `cpt.meanvar()`; `strucchange::breakpoints()` for breaks in a regression.
+
+## Anomaly and outlier detection {.smaller}
+
+Find single points or windows that do not fit the rest: fraud, equipment faults, data entry errors.
+
+- **Builds on:** residual diagnostics (05), prediction intervals (07, 12), Kalman innovations (08), window features (14).
+- **What changes:** a rule for flagging (a residual beyond a threshold, a point outside the interval), and robust fits so the outliers do not distort the model they are judged against.
+- **Types:** additive outliers (one point), level shifts and temporary changes. These are the intervention variables of 03, with the date unknown.
+- **In R:** `forecast::tsoutliers()`, `tsoutliers::tso()`, `isotree::isolation.forest()` on window features. Score with precision and recall.
+
+## Cointegration and error correction {.smaller}
+
+Two nonstationary series that wander together, so a linear combination of them is stationary: prices of the same good in two markets, short and long interest rates, consumption and income.
+
+$$
+\Delta y_t = \alpha\,(y_{t-1} - \beta x_{t-1}) + \text{lagged differences} + \varepsilon_t
+$$
+
+- **Builds on:** differencing and unit roots (04), VAR (09).
+- **What changes:** differencing each series before a VAR throws away the long-run link. The error correction term pulls the series back toward $y = \beta x$.
+- **In R:** Engle-Granger (regress $y$ on $x$, test the residuals for a unit root); `urca::ca.jo()` for the Johansen test, `tsDyn::VECM()`.
+
+## Dynamic factor models {.smaller}
+
+Many series (dozens to hundreds) driven by a few common factors: regional unemployment rates, sensor arrays, monthly indicators used to nowcast GDP.
+
+$$
+\mathbf{y}_t = \Lambda \mathbf{f}_t + \mathbf{e}_t, \qquad \mathbf{f}_t = \Phi \mathbf{f}_{t-1} + \mathbf{w}_t
+$$
+
+- **Builds on:** state space models (08): the factors are the state and $\Lambda$ is $A$. The factors follow a VAR (09).
+- **What changes:** the dimension. Principal components give starting values, and the Kalman filter handles series with missing or late values.
+- **In R:** `dfms::DFM()`, `MARSS`.
+
+## Volatility models (GARCH) {.smaller}
+
+The variance changes over time and comes in clusters: calm periods and turbulent periods in financial returns, or in electricity prices.
+
+$$
+\varepsilon_t = \sigma_t z_t, \qquad \sigma_t^2 = \omega + \alpha\,\varepsilon_{t-1}^2 + \beta\,\sigma_{t-1}^2
+$$
+
+- **Builds on:** ARMA models (04). A GARCH model is an ARMA model for $\varepsilon_t^2$. A Ljung-Box test on squared residuals (05) detects it.
+- **What changes:** the likelihood has a variance that moves over time, so prediction intervals widen in turbulent periods.
+- **In R:** `rugarch`, `fGarch`, `tseries::garch()`.
+
+## Transfer function models {.smaller}
+
+A lagged regression where the effect of the input spreads over many lags in a pattern, such as advertising whose effect decays over the following weeks.
+
+$$
+y_t = \frac{\omega(B)}{\delta(B)}\, x_{t-b} + \eta_t, \qquad \eta_t \sim \text{ARMA}
+$$
+
+- **Builds on:** lagged regression, the CCF and prewhitening (03), regression with ARIMA errors (06).
+- **What changes:** a ratio of two short polynomials describes a long lag effect with few parameters. The prewhitened CCF suggests $b$ and the shape.
+- **In R:** `TSA::arimax()`, or `ARIMA(y ~ x + lag(x) + ...)` in `fable` for a finite number of lags.
+
+## Seasonal adjustment with X-13ARIMA-SEATS {.smaller}
+
+How statistical agencies produce the seasonally adjusted series in the news: the unemployment rate, retail sales, housing starts.
+
+- **Builds on:** regARIMA (06) to extend the series with forecasts and estimate trading day, holiday and outlier effects; Henderson and seasonal moving-average filters (02); the spectrum (13) to check for leftover seasonal peaks.
+- **What changes:** the pieces run together as one standard procedure, with diagnostics for whether the adjustment worked.
+- **In R:** `seasonal::seas()`, which runs the Census Bureau program.
+
+## Hierarchical forecasting and reconciliation {.smaller}
+
+Series that add up: products to categories to total sales, counties to states to the nation.
+
+- **Builds on:** forecasts for each series with ETS or ARIMA (05 to 07), and global models (12).
+- **What changes:** forecasts made separately do not add up. Reconciliation adjusts them so they do: bottom-up, top-down, or MinT, which uses the forecast error covariance to combine all levels.
+- **Often a gain:** the reconciled forecasts are usually more accurate than the separate ones.
+- **In R:** `aggregate_key()` and `reconcile(min_trace())` in `fable`.
+
+## Counts and intermittent demand {.smaller}
+
+Small counts with many zeros: rare disease cases, hospital admissions for one condition, spare parts.
+
+- **Builds on:** regression with lags (03), exponential smoothing (07).
+- **What changes:** normal errors give negative or fractional forecasts. Use Poisson or negative binomial regression on lagged counts, or Croston's method, which smooths the sizes of nonzero demands and the gaps between them separately.
+- **Scoring:** MAPE fails with zeros. Use MASE or a score on the whole forecast distribution.
+- **In R:** `tscount::tsglm()`, `CROSTON()` in `fable`.
+
+## Regime switching and hidden Markov models {.smaller}
+
+The series switches among a few states with different behavior: recession and expansion, sleep stages, active and resting periods in wearable data.
+
+- **Builds on:** state space models (08), with a state that takes a few discrete values. Also Gaussian mixtures and EM (14): a mixture whose cluster label follows a Markov chain over time.
+- **What changes:** the Kalman filter is replaced by the forward algorithm (the Hamilton filter), which gives the probability of each state at each time.
+- **In R:** `depmixS4`, `MSwM`.
+
+## Bayesian structural time series and causal impact {.smaller}
+
+Estimate the effect of an intervention without a control group: a marketing campaign, a new law, a hospital policy.
+
+- **Builds on:** structural state space models (08), regression on related series (06), intervention variables (03).
+- **What changes:** fit the model before the intervention, forecast what would have happened without it, and compare with what did happen. Priors choose which control series to use.
+- **Assumption:** the control series were not affected by the intervention.
+- **In R:** `bsts`, `CausalImpact`.
+
+## Long memory {.smaller}
+
+The ACF decays very slowly, more slowly than any ARMA model allows: river flows (the Nile), network traffic, volatility.
+
+$$
+(1 - B)^d x_t = w_t, \qquad 0 < d < 0.5
+$$
+
+- **Builds on:** differencing (04) with a fractional $d$, between stationary ARMA ($d = 0$) and a unit root ($d = 1$). In the spectrum (13), long memory is a peak that grows without bound at frequency 0.
+- **What changes:** estimate $d$, for example by regressing the log periodogram on log frequency near 0, then fit an ARFIMA model.
+- **In R:** `fracdiff::fracdiff()`, `arfima`.
+
+## Time-frequency analysis {.smaller}
+
+The frequencies themselves change over time: speech, music, EEG, a gait that changes as a runner tires.
+
+- **Builds on:** the periodogram over moving windows (the guitar intro in 13).
+- **What changes:** a trade-off. Short windows locate changes in time but blur frequency; long windows do the opposite. Wavelets use short windows for high frequencies and long windows for low ones.
+- **Output:** a spectrogram, a picture of power by time and frequency.
+- **In R:** `signal::specgram()`, `WaveletComp`.
+
+## Multiple and complex seasonality {.smaller}
+
+Hourly data have daily, weekly and yearly cycles. Weekly data have a 52.18-week year.
+
+- **Builds on:** Fourier terms (03), STL decomposition (02), regression with ARIMA errors (06).
+- **What changes:** one set of Fourier terms per period, each with its own $K$. Decompositions that handle several periods at once (MSTL), and TBATS.
+- **In R:** `ARIMA(y ~ fourier(period = "day", K = 10) + fourier(period = "week", K = 5))`, `STL()` with several `season()` terms in `feasts`, `forecast::tbats()`.
+
+## Scoring probabilistic forecasts {.smaller}
+
+Judge the whole forecast distribution, not only the point forecast: the needs of a hospital depend on the 90th percentile of admissions, not the mean.
+
+- **Builds on:** prediction intervals (07, 08), quantile forests and boosting, and conformal intervals (12).
+- **What changes:** proper scores. The pinball (quantile) loss scores a quantile; CRPS scores the whole distribution; coverage and width score an interval.
+- **In R:** `accuracy()` in `fabletools` with `CRPS`, `winkler_score` and `quantile_score`; the `scoringRules` package.
+
+## Longitudinal data: many short series {.smaller}
+
+Repeated measurements on many subjects: blood pressure at each clinic visit, symptom scores in a trial, students' test scores by term.
+
+- **Builds on:** regression with correlated errors (06), global models (12).
+- **What changes:** each subject gets a random intercept (and slope), and the errors within a subject follow an AR(1) or similar structure. Visits can be irregular in time.
+- **Questions:** effects of treatment and time on the average subject, and how much subjects differ.
+- **In R:** `nlme::lme()` with `correlation = corAR1()` or `corCAR1()` for irregular times.

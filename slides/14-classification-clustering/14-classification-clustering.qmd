@@ -1,0 +1,1098 @@
+---
+title: "2026 Time Series"
+author: "14 - Classification and Clustering"
+format:
+  revealjs:
+    slide-number: true
+    smaller: false
+    scrollable: true
+    toc: true
+    toc-depth: 1
+    mermaid:
+      theme: neutral
+execute:
+  echo: true
+  warning: false
+  message: false
+editor: source
+editor_options:
+  chunk_output_type: console
+---
+
+```{r, echo=FALSE}
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(patchwork)
+library(ranger)
+library(nnet)
+library(dtw)
+library(cluster)
+library(mclust)
+theme_set(theme_minimal(base_size = 14))
+set.seed(2026)
+
+acts <- c("Walking", "Upstairs", "Downstairs", "Sitting", "Standing", "Lying")
+act_cols <- setNames(c("#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#6250d6"), acts)
+axis_cols <- c(x = "#2a78d6", y = "#eb6834", z = "#1baf7a")
+
+d    <- readRDS("data/hapt-windows.rds")
+info <- d$info
+X <- d$x / 1000; Y <- d$y / 1000; Z <- d$z / 1000   # milli-g to g
+mag <- sqrt(X^2 + Y^2 + Z^2)
+raw <- readRDS("data/hapt-raw.rds")
+raw$mag <- sqrt(raw$x^2 + raw$y^2 + raw$z^2)
+test_users <- c(2, 4, 9, 10, 12, 13, 18, 20, 24)
+te <- info$user %in% test_users
+acc <- function(pred, truth) mean(as.character(pred) == as.character(truth))
+pct <- function(p) paste0(round(100 * p), "%")
+```
+
+# Motivation
+
+## What was this person doing?
+
+```{r}
+#| echo: false
+#| fig-height: 4.2
+r1 <- raw[raw$exp == 1, ]
+seg_mid <- function(a) {             # 10 seconds from the middle of the first bout of activity a
+  i <- which(r1$activity == a)
+  runs <- split(i, cumsum(c(1, diff(i) != 1)))
+  r <- runs[[1]]
+  m <- r[floor(length(r) / 2)]
+  (m - 250):(m + 249)
+}
+panel_act <- c(A = "Upstairs", B = "Sitting", C = "Walking", D = "Lying")
+mot <- bind_rows(lapply(names(panel_act), function(p) {
+  i <- seg_mid(panel_act[[p]])
+  tibble(panel = p, activity = panel_act[[p]], t = (seq_along(i) - 1) / 50,
+         x = r1$x[i], y = r1$y[i], z = r1$z[i])
+})) |>
+  pivot_longer(c(x, y, z), names_to = "axis", values_to = "g")
+p_mot <- ggplot(mot, aes(t, g, colour = axis)) +
+  geom_line(linewidth = 0.5) +
+  facet_wrap(~panel, ncol = 2) +
+  scale_colour_manual(values = axis_cols) +
+  labs(x = "seconds", y = "acceleration (g)", colour = "axis")
+p_mot
+```
+
+Ten seconds from a phone worn on the waist. Which panel is walking? Upstairs? Sitting? Lying down?
+
+## The answers
+
+```{r}
+#| echo: false
+#| fig-height: 4.2
+lab_panel <- setNames(paste0(names(panel_act), ": ", panel_act), names(panel_act))
+p_mot + facet_wrap(~panel, ncol = 2, labeller = as_labeller(lab_panel))
+```
+
+Moving activities wiggle with each step. Still postures are flat, and *which* axis carries gravity (1 g) tells sitting from lying.
+
+## Where the data come from {.smaller}
+
+- 30 volunteers aged 19 to 48, each with a Samsung Galaxy S II phone on the waist.
+- Accelerometer recorded at 50 samples per second in three directions $x, y, z$.
+- Activities were video-recorded and labeled by hand: walking, walking upstairs, walking downstairs, sitting, standing, lying.
+- UCI Machine Learning Repository, "Smartphone-Based Recognition of Human Activities and Postural Transitions" (Reyes-Ortiz et al.), CC BY 4.0.
+
+## One full recording
+
+```{r}
+#| echo: false
+#| fig-height: 4.2
+runs <- r1 |>
+  mutate(run = cumsum(c(1, diff(as.integer(factor(activity, exclude = NULL))) != 0))) |>
+  filter(!is.na(activity)) |>
+  group_by(run, activity) |>
+  summarise(start = min(t) / 60, end = max(t) / 60, .groups = "drop")
+ggplot() +
+  geom_rect(data = runs, aes(xmin = start, xmax = end, ymin = -Inf, ymax = Inf, fill = activity),
+            alpha = 0.35) +
+  geom_line(data = r1[seq(1, nrow(r1), by = 2), ], aes(t / 60, mag), linewidth = 0.25) +
+  scale_fill_manual(values = act_cols, drop = FALSE) +
+  labs(x = "minutes", y = "total acceleration (g)", fill = NULL)
+```
+
+User 1, first session: total acceleration $\sqrt{x^2+y^2+z^2}$, shaded by the hand label. White gaps are transitions such as sit-to-stand.
+
+## Lots of data {.smaller}
+
+```{r}
+#| echo: false
+n_win <- nrow(info)
+n_users <- length(unique(info$user))
+```
+
+- `r n_users` people and `r length(unique(info$exp))` recordings.
+- Cut into `r format(n_win, big.mark = ",")` windows of 2.56 seconds (128 samples) that each lie inside one labeled activity.
+- Roughly `r round(n_win * 2.56 / 3600, 1)` hours of labeled movement.
+
+```{r}
+#| echo: false
+knitr::kable(t(as.matrix(table(info$activity))))
+```
+
+## The same activity looks different on different people
+
+```{r}
+#| echo: false
+#| fig-height: 4.2
+walk_people <- info |> mutate(row = row_number()) |>
+  filter(activity == "Walking") |> group_by(user) |> slice(3) |> ungroup() |> slice(1:12)
+wp <- bind_rows(lapply(seq_len(nrow(walk_people)), function(k) {
+  tibble(user = paste("user", walk_people$user[k]), t = (0:127) / 50,
+         g = mag[walk_people$row[k], ])
+}))
+wp$user <- factor(wp$user, levels = unique(wp$user))
+ggplot(wp, aes(t, g)) + geom_line(linewidth = 0.4, colour = act_cols[["Walking"]]) +
+  facet_wrap(~user, ncol = 4) +
+  labs(x = "seconds", y = "total acceleration (g)")
+```
+
+One walking window from each of 12 people. Same rhythm, different shapes, and the steps never line up in time.
+
+## Two questions about the same data
+
+:::: {.columns}
+::: {.column width="50%"}
+**Classification**
+
+- We have windows **with labels**.
+- Learn a rule that predicts the label of a new window.
+- "Is this person walking or climbing stairs?"
+:::
+::: {.column width="50%"}
+**Clustering**
+
+- We have windows **without labels**.
+- Group windows that look alike; the groups become the labels.
+- "What kinds of movement are in these recordings?"
+:::
+::::
+
+## Labeled versus unlabeled
+
+| | Classification | Clustering |
+|---|---|---|
+| Data | windows and labels | windows only |
+| Number of groups | fixed by the labels | chosen by us ($k$) |
+| What counts as "similar" | learned from the labels | set by our features and distance |
+| How we judge it | accuracy on held-out labels | internal scores, or compare to labels afterward |
+
+## What follows from that
+
+- In clustering there is no "right answer" to score against. We use internal measures, or labels we kept aside.
+- Clusters do not have to match the labels we care about. They follow whatever the features make similar.
+- Choosing $k$ is part of the clustering problem.
+- With wearables, a classifier must work on **new people**, so it is tested on people it never saw.
+
+## The plan
+
+1. Cut each recording into short windows.
+2. Describe each window, either by a few **features** or by its **distance** to other windows.
+3. With labels, learn to predict them: **classification**. Without labels, group the windows: **clustering**.
+
+Both parts of the deck use the same windows, features and distances.
+
+# Part 1: Classification
+
+## The setup
+
+Each window $i$ is a short multivariate series and a label:
+
+$$
+\mathbf{w}_i = \big(x_{i,t},\, y_{i,t},\, z_{i,t}\big)_{t=1}^{128}, \qquad c_i \in \{\text{Walking}, \dots, \text{Lying}\}.
+$$
+
+- Goal: a rule $\hat c = f(\mathbf{w})$ that labels new windows.
+- Two ways to build $f$: **summarize** each window into a few numbers, or **compare whole shapes** to labeled windows.
+- Forecasting predicted the next value; here one label covers 128 values.
+
+## Cutting a recording into windows
+
+```{r}
+#| echo: false
+#| fig-height: 4
+seg <- r1[r1$t >= 290 & r1$t < 330, ]
+w_edges <- info |> filter(exp == 1) |> mutate(t0 = (start - 1) / 50, t1 = t0 + 128 / 50) |>
+  filter(t0 >= 290, t1 <= 330)
+ggplot() +
+  geom_rect(data = w_edges, aes(xmin = t0, xmax = t1, ymin = -Inf, ymax = Inf, fill = activity),
+            alpha = 0.3, colour = "white", linewidth = 1) +
+  geom_line(data = seg, aes(t, mag), linewidth = 0.3) +
+  scale_fill_manual(values = act_cols) +
+  labs(x = "seconds", y = "total acceleration (g)", fill = NULL)
+```
+
+Each shaded box is one 2.56-second window with one label. Stretches without a box are transitions or leftover samples.
+
+## Features from a window {.smaller}
+
+| Feature | What it measures | Separates |
+|---|---|---|
+| mean of $x$, $y$, $z$ | direction of gravity (posture) | lying from upright |
+| SD of total acceleration | how much the body moves | moving from still |
+| dominant frequency | step rate (Deck 13) | walking from stairs |
+| power share 1 to 3 Hz | how much variance is at step frequencies | moving from still |
+| peak ACF at lags 0.4 to 1.5 s | how regular the steps are | moving from still |
+
+## Features: the code
+
+```{r}
+#| output: false
+fs <- 50
+spec_mag <- function(v) spec.pgram(v, taper = 0, detrend = TRUE, plot = FALSE)
+features <- function(X, Y, Z) {
+  mag <- sqrt(X^2 + Y^2 + Z^2)
+  sp  <- apply(mag, 1, spec_mag)
+  data.frame(
+    mean_x   = rowMeans(X), mean_y = rowMeans(Y), mean_z = rowMeans(Z),
+    sd_mag   = apply(mag, 1, sd),
+    dom_freq = sapply(sp, function(p) fs * p$freq[which.max(p$spec)]),
+    band_1_3 = sapply(sp, function(p) { f <- fs * p$freq; sum(p$spec[f >= 1 & f <= 3]) / sum(p$spec) }),
+    acf_step = apply(mag, 1, function(v) max(acf(v, lag.max = 75, plot = FALSE)$acf[21:76])))
+}
+feat <- features(X, Y, Z)
+df   <- cbind(feat, activity = info$activity)
+```
+
+## Two features already separate a lot
+
+```{r}
+#| echo: false
+#| fig-height: 4.2
+ggplot(df, aes(sd_mag, mean_x, colour = activity)) +
+  geom_point(size = 1, alpha = 0.5) +
+  scale_x_log10() +
+  scale_colour_manual(values = act_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(x = "SD of total acceleration (g, log scale)", y = "mean of x (g)", colour = NULL)
+```
+
+Moving versus still, then lying versus upright. Walking versus stairs and sitting versus standing overlap.
+
+## Step rate: a spectral feature
+
+```{r}
+#| echo: false
+#| fig-height: 4.2
+dyn <- df |> filter(activity %in% acts[1:3])
+ggplot(dyn, aes(dom_freq, fill = activity)) +
+  geom_histogram(binwidth = 50 / 128, boundary = 0, position = "identity", alpha = 0.6) +
+  coord_cartesian(xlim = c(0, 5)) +
+  scale_fill_manual(values = act_cols) +
+  labs(x = "dominant frequency of total acceleration (Hz)", y = "windows", fill = NULL)
+```
+
+The periodogram peak sits near `r round(median(dyn$dom_freq[dyn$activity == "Walking"]), 2)` Hz for walking and `r round(median(dyn$dom_freq[dyn$activity == "Upstairs"]), 2)` Hz on stairs (medians). The bins are the Fourier frequencies $50k/128$.
+
+## Training and test sets: by person
+
+- Windows from the same person, and the same bout, look alike.
+- A random split puts neighboring windows of one bout in both sets, so the test checks memory, not generalization.
+- We hold out **whole people**: users `r paste(test_users, collapse = ", ")` form the test set (the split used by the data's authors).
+- Training: `r format(sum(!te), big.mark = ",")` windows from `r length(unique(info$user[!te]))` people. Test: `r format(sum(te), big.mark = ",")` windows from `r length(test_users)` people.
+
+## How much a random split flatters the model
+
+```{r}
+set.seed(1)
+rand <- sample(nrow(df)) <= sum(!te)               # same size, random windows
+rf_rand <- ranger(activity ~ ., df[rand, ], num.trees = 500)
+rf_user <- ranger(activity ~ ., df[!te, ], num.trees = 500)
+c(random_split = acc(predict(rf_rand, df[!rand, ])$predictions, df$activity[!rand]),
+  by_person    = acc(predict(rf_user, df[te, ])$predictions,    df$activity[te]))
+```
+
+The same forest looks much better when the test windows come from people it has already seen. This is the classification version of the leakage problem from Deck 12.
+
+## Model 1: multinomial logistic regression {.smaller}
+
+With features $\mathbf{u}$ and classes $k = 1, \dots, K$:
+
+$$
+P(c = k \mid \mathbf{u}) = \frac{\exp(\beta_{0k} + \mathbf{u}^\top \boldsymbol\beta_k)}{\sum_{j=1}^{K} \exp(\beta_{0j} + \mathbf{u}^\top \boldsymbol\beta_j)}, \qquad \boldsymbol\beta_1 = \mathbf{0}.
+$$
+
+- One linear score per class; the **softmax** turns scores into probabilities that sum to 1.
+- $\log\{P(c=k)/P(c=1)\}$ is linear in $\mathbf{u}$, so the class boundaries are straight lines (hyperplanes).
+- Fit by maximum likelihood. Predict the class with the largest probability.
+
+## Fitting the logistic model
+
+```{r}
+ml <- multinom(activity ~ ., data = df[!te, ], trace = FALSE, maxit = 1000)
+pred_ml <- predict(ml, df[te, ])
+acc(pred_ml, df$activity[te])
+```
+
+`r pct(acc(pred_ml, df$activity[te]))` of test windows from `r length(test_users)` new people are labeled correctly. With six classes, guessing gets about 17%.
+
+## Model 2: classification trees {.smaller}
+
+A regression tree (Deck 12) splits to reduce squared error. A classification tree splits to make each leaf **purer**.
+
+With $\hat{p}_{mk}$ the share of class $k$ in node $m$, the **Gini impurity** is
+
+$$
+G_m = \sum_{k=1}^{K} \hat{p}_{mk}(1 - \hat{p}_{mk}).
+$$
+
+- $G_m = 0$ when the node holds one class; it is largest when classes are equally mixed.
+- A split is chosen to minimize the size-weighted Gini of the two children.
+- A leaf predicts class shares $\hat{p}_{mk}$; a **random forest** averages them over trees.
+
+## Gini by hand {.smaller}
+
+A node holds 10 walking and 10 sitting windows: $G = 2(0.5)(0.5) = 0.5$.
+
+| Split | Left child | Right child | Weighted Gini |
+|---|---|---|---|
+| SD of acceleration $< 0.05$ | 0 walk, 10 sit: $G=0$ | 10 walk, 0 sit: $G=0$ | $0$ |
+| mean of $y$ $< 0$ | 8 walk, 4 sit: $G=0.444$ | 2 walk, 6 sit: $G=0.375$ | $0.6(0.444) + 0.4(0.375) = 0.417$ |
+
+The tree takes the first split: it leaves two pure nodes.
+
+## Fitting the forest
+
+```{r}
+set.seed(1)
+rf <- ranger(activity ~ ., df[!te, ], num.trees = 500, importance = "permutation")
+pred_rf <- predict(rf, df[te, ])$predictions
+acc(pred_rf, df$activity[te])
+```
+
+The forest gets `r pct(acc(pred_rf, df$activity[te]))`, close to the logistic model. A flexible model does not help much when the features themselves overlap.
+
+## The confusion matrix
+
+```{r}
+#| echo: false
+#| fig-height: 4.2
+cm <- as.data.frame(table(truth = df$activity[te], predicted = pred_rf))
+cm <- cm |> group_by(truth) |> mutate(share = Freq / sum(Freq)) |> ungroup()
+ggplot(cm, aes(predicted, truth, fill = share)) +
+  geom_tile(colour = "white", linewidth = 1) +
+  geom_text(aes(label = Freq, colour = share > 0.5), size = 4.5) +
+  scale_fill_gradient(low = "#f4f4f2", high = "#184f95", limits = c(0, 1)) +
+  scale_colour_manual(values = c(`FALSE` = "#222222", `TRUE` = "white"), guide = "none") +
+  scale_y_discrete(limits = rev) +
+  labs(x = "predicted", y = "true", fill = "row share")
+```
+
+Rows are the true activity. Errors stay inside two blocks: the three walking types, and sitting versus standing.
+
+## Accuracy is not the only score {.smaller}
+
+For class $k$: **precision** = share of windows predicted $k$ that are $k$; **recall** = share of true $k$ windows that are found; $F_1 = 2PR/(P+R)$.
+
+```{r}
+#| echo: false
+tab <- table(df$activity[te], pred_rf)
+prec <- diag(tab) / colSums(tab); rec <- diag(tab) / rowSums(tab)
+f1 <- 2 * prec * rec / (prec + rec)
+knitr::kable(data.frame(precision = round(prec, 2), recall = round(rec, 2), F1 = round(f1, 2)))
+```
+
+**Macro $F_1$** averages over classes: `r round(mean(f1), 2)`. It does not let a common class hide a rare one.
+
+## Why these two pairs get confused
+
+- **Sitting vs standing**: the phone is on the waist, so the hip is upright in both. Only a small tilt differs.
+- **Walking vs stairs**: same step rhythm. The difference is in the shape of each step, which a few summary numbers do not keep.
+- Lying is never confused: gravity moves to another axis.
+- Next: a method that compares the **whole shape** of a window.
+
+## Model 3: nearest neighbor
+
+To label a new window, find the most similar labeled window and copy its label.
+
+$$
+\hat c(\mathbf{w}) = c_{j^*}, \qquad j^* = \arg\min_j \, d(\mathbf{w}, \mathbf{w}_j).
+$$
+
+- No model is fit. All the work is in the distance $d$.
+- Euclidean distance compares time $t$ with time $t$: $d_E(\mathbf{a}, \mathbf{b}) = \sqrt{\sum_t \lVert \mathbf{a}_t - \mathbf{b}_t \rVert^2}$.
+- That is a problem when the same steps happen at slightly different times.
+
+## Two walking windows, out of step
+
+```{r}
+#| echo: false
+#| fig-height: 4
+ds <- function(M) M[, seq(1, ncol(M), by = 2)]       # 50 to 25 samples per second
+M2 <- ds(mag)
+wk <- which(info$activity == "Walking" & info$user == 1)
+st <- which(info$activity == "Standing" & info$user == 1)[1]
+a_i <- wk[2]; b_i <- wk[5]
+two <- tibble(t = rep((0:63) / 25, 3),
+              g = c(M2[a_i, ], M2[b_i, ], M2[st, ]),
+              window = rep(c("walking A", "walking B", "standing"), each = 64))
+ggplot(two, aes(t, g, colour = window)) + geom_line(linewidth = 0.7) +
+  scale_colour_manual(values = c(`walking A` = act_cols[["Walking"]], `walking B` = "#555555",
+                                 standing = act_cols[["Standing"]])) +
+  labs(x = "seconds", y = "total acceleration (g)", colour = NULL)
+```
+
+```{r}
+#| echo: false
+dE <- function(a, b) sqrt(sum((a - b)^2))
+```
+
+Euclidean distance: walking A to walking B is `r round(dE(M2[a_i, ], M2[b_i, ]), 2)`, walking A to standing is `r round(dE(M2[a_i, ], M2[st, ]), 2)`. The flat window is "closer".
+
+## Dynamic time warping {.smaller}
+
+DTW lets one series stretch or compress in time before comparing. For series $a_1, \dots, a_n$ and $b_1, \dots, b_m$:
+
+$$
+D(i, j) = |a_i - b_j| + \min\{D(i-1, j),\; D(i, j-1),\; D(i-1, j-1)\},
+$$
+
+with $D(0, 0) = 0$ and $D(i, 0) = D(0, j) = \infty$. The distance is $d_{DTW} = D(n, m)$.
+
+- $D(i,j)$ is the cheapest way to match $a_1..a_i$ with $b_1..b_j$.
+- Each step moves right, down or diagonally, so time order is kept.
+- Filling the table costs $O(nm)$ operations.
+
+## DTW by hand {.smaller}
+
+$a = (0, 2, 1, 0)$, $b = (0, 0, 2, 1)$: the same bump, one step later.
+
+```{r}
+#| echo: false
+dtw_table <- function(a, b) {
+  n <- length(a); m <- length(b)
+  D <- matrix(Inf, n + 1, m + 1); D[1, 1] <- 0
+  for (i in 1:n) for (j in 1:m)
+    D[i + 1, j + 1] <- abs(a[i] - b[j]) + min(D[i, j + 1], D[i + 1, j], D[i, j])
+  D[-1, -1]
+}
+a <- c(0, 2, 1, 0); b <- c(0, 0, 2, 1)
+Dab <- dtw_table(a, b)
+dimnames(Dab) <- list(paste0("a=", a), paste0("b=", b))
+knitr::kable(Dab)
+```
+
+$d_{DTW} = D(4,4) =$ `r Dab[4, 4]`, while Euclidean gives $\sqrt{0+4+1+1} =$ `r round(sqrt(sum((a - b)^2)), 2)`. Follow the path back: the bump in $a$ matches the bump in $b$.
+
+## The DTW function in R
+
+```{r}
+dtw_table(c(0, 2, 1, 0), c(0, 0, 2, 1))[4, 4]
+dtw(c(0, 2, 1, 0), c(0, 0, 2, 1), step.pattern = symmetric1)$distance
+```
+
+- `step.pattern = symmetric1` is exactly the recursion on the previous slide.
+- For three-axis windows, $|a_i - b_j|$ becomes the Euclidean distance between the 3-vectors $\mathbf{a}_i$ and $\mathbf{b}_j$.
+
+## The warping path on real windows
+
+```{r}
+#| echo: false
+#| fig-height: 4
+al <- dtw(M2[a_i, ], M2[b_i, ], step.pattern = symmetric1, keep.internals = TRUE)
+lk <- tibble(i = al$index1, j = al$index2)[seq(1, length(al$index1), by = 3), ]
+off <- 1
+pa <- tibble(t = (0:63) / 25, g = M2[a_i, ] + off)
+pb <- tibble(t = (0:63) / 25, g = M2[b_i, ])
+ggplot() +
+  geom_segment(data = lk, aes(x = (i - 1) / 25, xend = (j - 1) / 25,
+                              y = M2[a_i, i] + off, yend = M2[b_i, j]),
+               colour = "grey70", linewidth = 0.3) +
+  geom_line(data = pa, aes(t, g), colour = act_cols[["Walking"]], linewidth = 0.7) +
+  geom_line(data = pb, aes(t, g), colour = "#555555", linewidth = 0.7) +
+  annotate("text", x = 2.6, y = c(off + 1, 1), label = c("walking A (shifted up)", "walking B"),
+           hjust = 1, vjust = -2.2, size = 4) +
+  labs(x = "seconds", y = "total acceleration (g)")
+```
+
+Grey lines join matched time points. DTW: walking A to B is `r round(dtw(M2[a_i, ], M2[b_i, ], step.pattern = symmetric1)$distance, 2)`, A to standing is `r round(dtw(M2[a_i, ], M2[st, ], step.pattern = symmetric1)$distance, 2)`.
+
+## Limiting the warp
+
+- Unlimited warping can match one step in $a$ to ten in $b$, so very different series can look close.
+- A **Sakoe-Chiba band** only allows matches with $|i - j| \le w$.
+- We use $w = 8$ samples (0.32 seconds at 25 per second), about half a step.
+- The band also cuts the cost from $O(nm)$ to $O(nw)$.
+
+## 1-NN with DTW: the code
+
+```{r}
+#| cache: true
+X2 <- ds(X); Y2 <- ds(Y); Z2 <- ds(Z)
+win3 <- function(i) cbind(X2[i, ], Y2[i, ], Z2[i, ])
+set.seed(2)
+tr_i <- unlist(lapply(split(which(!te), info$activity[!te]), sample, 50))  # 300 training
+te_i <- unlist(lapply(split(which(te),  info$activity[te]),  sample, 25))  # 150 test
+D_dtw <- D_euc <- matrix(NA, length(te_i), length(tr_i))
+for (i in seq_along(te_i)) for (j in seq_along(tr_i)) {
+  a <- win3(te_i[i]); b <- win3(tr_i[j])
+  D_dtw[i, j] <- dtw(a, b, step.pattern = symmetric1, distance.only = TRUE,
+                     window.type = "sakoechiba", window.size = 8)$distance
+  D_euc[i, j] <- sqrt(sum((a - b)^2))
+}
+```
+
+DTW is slow, so we use 50 training windows per class and 25 test windows per class (from the held-out people).
+
+## 1-NN results
+
+```{r}
+nn_dtw <- info$activity[tr_i][apply(D_dtw, 1, which.min)]
+nn_euc <- info$activity[tr_i][apply(D_euc, 1, which.min)]
+truth  <- info$activity[te_i]
+c(euclidean = acc(nn_euc, truth), dtw = acc(nn_dtw, truth))
+```
+
+```{r}
+#| echo: false
+moving <- truth %in% acts[1:3]
+```
+
+On the 75 moving test windows, Euclidean 1-NN calls `r sum(nn_euc[moving] %in% acts[4:6])` of them a still posture. DTW does that `r sum(nn_dtw[moving] %in% acts[4:6])` times.
+
+## Scoreboard {.smaller}
+
+```{r}
+#| echo: false
+set.seed(1)
+rf_small <- ranger(activity ~ ., df[tr_i, ], num.trees = 500)
+ml_small <- multinom(activity ~ ., data = df[tr_i, ], trace = FALSE, maxit = 1000)
+score <- tibble(
+  Method = c("Logistic, features", "Random forest, features", "Logistic, features",
+             "Random forest, features", "1-NN, Euclidean", "1-NN, DTW"),
+  `Training windows` = c(sum(!te), sum(!te), 300, 300, 300, 300),
+  `Accuracy (150 test windows)` = c(acc(predict(ml, df[te_i, ]), truth),
+                                    acc(predict(rf, df[te_i, ])$predictions, truth),
+                                    acc(predict(ml_small, df[te_i, ]), truth),
+                                    acc(predict(rf_small, df[te_i, ])$predictions, truth),
+                                    acc(nn_euc, truth), acc(nn_dtw, truth)))
+score$`Accuracy (150 test windows)` <- pct(score$`Accuracy (150 test windows)`)
+knitr::kable(score)
+```
+
+All rows are scored on the same 150 test windows from people not used in training.
+
+## How to read the scoreboard
+
+- Euclidean 1-NN is the worst: a flat window is closer than an out-of-step walking window.
+- DTW 1-NN is the best, with only 300 labeled windows and no features. It keeps the shape of each step, which the summary features lose.
+- DTW labels `r sum(nn_dtw[moving] == truth[moving])` of the 75 moving windows correctly; the forest trained on all `r format(sum(!te), big.mark = ",")` windows gets `r sum(predict(rf, df[te_i, ])$predictions[moving] == truth[moving])`.
+- The cost: `r format(length(D_dtw), big.mark = ",")` DTW computations for 150 test windows. Features scale to millions of windows.
+
+## Beyond these three {.smaller}
+
+| Approach | Idea |
+|---|---|
+| Hidden Markov model | adds "activities last a while" through a transition matrix (a state-space model with discrete states) |
+| ROCKET | thousands of random convolution filters as features, then a linear classifier |
+| CNN / LSTM | learn features from the raw signal; needs many labeled windows (Deck 10) |
+| Large feature sets (catch22, tsfresh) | automatic summaries, then a forest or boosting |
+
+# Part 2: Clustering
+
+## The same windows, without labels
+
+```{r}
+#| echo: false
+#| fig-height: 4.2
+ggplot(df, aes(sd_mag, mean_x)) +
+  geom_point(size = 1, alpha = 0.3, colour = "grey30") +
+  scale_x_log10() +
+  labs(x = "SD of total acceleration (g, log scale)", y = "mean of x (g)")
+```
+
+Can we recover the activities from structure alone? How many groups are there?
+
+## Scale the features first
+
+Clustering uses distances, so a feature with a large spread dominates.
+
+- `mean_x` ranges over about 1.4 g; `sd_mag` over about 0.7 g; `band_1_3` is a proportion.
+- Standardize each feature to mean 0, SD 1 before clustering.
+- Choosing which features to include is choosing what "similar" means.
+
+```{r}
+cl_vars <- c("mean_x", "mean_y", "mean_z", "sd_mag", "band_1_3", "acf_step")
+U <- scale(feat[, cl_vars])
+```
+
+## k-means {.smaller}
+
+Split $n$ points into $k$ groups $C_1, \dots, C_k$ to minimize the within-cluster sum of squares:
+
+$$
+W(C_1, \dots, C_k) = \sum_{\ell=1}^{k} \sum_{i \in C_\ell} \lVert \mathbf{u}_i - \bar{\mathbf{u}}_\ell \rVert^2 .
+$$
+
+**Lloyd's algorithm**
+
+1. Pick $k$ starting centers.
+2. Assign each point to its nearest center.
+3. Move each center to the mean of its points. Repeat 2 and 3 until nothing changes.
+
+## Lloyd's algorithm: the code {.smaller}
+
+```{r}
+#| output: false
+lloyd <- function(U, centers, iters) {
+  pts <- list(); ctr <- list()
+  for (s in 1:iters) {
+    d2 <- sapply(1:nrow(centers), function(l) colSums((t(U) - centers[l, ])^2))
+    cl <- max.col(-d2)                                 # nearest center
+    pts[[s]] <- data.frame(U, cluster = factor(cl), step = s)
+    new <- apply(U, 2, function(col) tapply(col, cl, mean))      # new means
+    ctr[[s]] <- data.frame(centers, new, cluster = factor(1:nrow(centers)), step = s)
+    centers <- new
+  }
+  list(points = do.call(rbind, pts), centers = do.call(rbind, ctr))
+}
+set.seed(3)
+toy <- rbind(matrix(rnorm(60, 0, .5), 30), matrix(rnorm(60, 3, .5), 30),
+             cbind(rnorm(30, 0, .5), rnorm(30, 3, .5)))
+steps <- lloyd(toy, centers = toy[c(1, 2, 3), ], iters = 3)
+```
+
+Each step lowers $W$, so the algorithm stops. It finds a local minimum, so `kmeans()` uses several random starts (`nstart`).
+
+## Lloyd's algorithm: three steps
+
+```{r}
+#| echo: false
+#| fig-height: 3.6
+ctr <- steps$centers
+names(ctr)[1:4] <- c("x", "y", "x_new", "y_new")
+ggplot(steps$points, aes(X1, X2, colour = cluster)) +
+  geom_point(size = 1.8, alpha = 0.6) +
+  geom_segment(data = ctr, aes(x = x, y = y, xend = x_new, yend = y_new),
+               colour = "grey30", linewidth = 0.5, linetype = "dashed",
+               arrow = arrow(length = unit(0.12, "inches"))) +
+  geom_point(data = ctr, aes(x, y, fill = cluster), colour = "black",
+             shape = 21, size = 6, stroke = 1.5) +
+  facet_wrap(~step, labeller = label_both) +
+  scale_colour_manual(values = unname(act_cols[c(1, 2, 3)])) +
+  scale_fill_manual(values = unname(act_cols[c(1, 2, 3)])) +
+  labs(x = NULL, y = NULL) + theme(legend.position = "none")
+```
+
+Large circles are the centers used in that step. Each point takes the color of its nearest center, and the arrow shows where the center moves next: the mean of its points.
+
+## Choosing $k$: the silhouette
+
+For point $i$: $a(i)$ = mean distance to points in its own cluster, $b(i)$ = mean distance to points in the nearest other cluster.
+
+$$
+s(i) = \frac{b(i) - a(i)}{\max\{a(i), b(i)\}} \in [-1, 1].
+$$
+
+- Near 1: well inside its cluster. Near 0: on a border. Negative: probably in the wrong cluster.
+- Average $s(i)$ over all points for each $k$ and pick the largest.
+
+## Silhouette for the activity windows
+
+```{r}
+#| cache: true
+dU <- dist(U)
+set.seed(3)
+km  <- lapply(2:8, function(k) kmeans(U, k, nstart = 20))
+sil <- sapply(km, function(m) mean(silhouette(m$cluster, dU)[, 3]))
+```
+
+```{r}
+#| echo: false
+#| fig-height: 2.8
+best_k <- (2:8)[which.max(sil)]
+ggplot(tibble(k = 2:8, sil = sil), aes(k, sil)) + geom_line(linewidth = 0.7, colour = "#2a78d6") +
+  geom_point(size = 3, colour = "#2a78d6") + labs(y = "mean silhouette")
+```
+
+The data prefer $k =$ `r best_k`, not the 6 activities we labeled.
+
+## What three clusters found
+
+```{r}
+#| echo: false
+km3 <- km[[best_k - 1]]
+tab3 <- table(activity = info$activity, cluster = km3$cluster)
+knitr::kable(as.data.frame.matrix(tab3))
+```
+
+The clusters are **moving**, **upright and still**, and **lying**. That is real structure, and it is coarser than our labels.
+
+## Comparing clusters with labels {.smaller}
+
+The **adjusted Rand index** (ARI) counts pairs of windows that the clustering and the labels put together (or apart), corrected for chance.
+
+- ARI = 1: the clusters are exactly the labels (up to renaming).
+- ARI near 0: no better than a random grouping with the same cluster sizes.
+- It is used only *after* clustering. The labels never enter the algorithm.
+
+```{r}
+c(k3 = adjustedRandIndex(km[[2]]$cluster, info$activity),
+  k6 = adjustedRandIndex(km[[5]]$cluster, info$activity))
+```
+
+## Six clusters are not six activities {.smaller}
+
+```{r}
+#| echo: false
+tab6 <- table(activity = info$activity, cluster = km[[5]]$cluster)
+knitr::kable(as.data.frame.matrix(tab6))
+```
+
+With $k = 6$, sitting and standing get separate clusters and one cluster is mostly downstairs. Walking and upstairs stay together, and **lying** splits in two.
+
+## Why lying splits in two
+
+```{r}
+#| echo: false
+#| fig-height: 3.8
+ly <- info$activity == "Lying"
+lying_cl <- km[[5]]$cluster[ly]
+per_user <- tapply(lying_cl, info$user[ly], function(v) max(table(v)) / length(v))
+ggplot(data.frame(feat[ly, ], cluster = factor(lying_cl)), aes(mean_y, mean_z, colour = cluster)) +
+  geom_point(size = 1.5, alpha = 0.6) +
+  scale_colour_manual(values = unname(act_cols[c(1, 2, 3, 4, 5, 6)])) +
+  labs(x = "mean of y (g)", y = "mean of z (g)", colour = "k-means cluster")
+```
+
+Gravity points in different directions for different people lying down. `r sum(per_user >= 0.9)` of `r length(per_user)` people have at least 90% of their lying windows in one cluster.
+
+## Hierarchical clustering {.smaller}
+
+Start with every point as its own cluster. Repeatedly merge the two closest clusters until one is left.
+
+| Linkage | Distance between clusters $A$ and $B$ |
+|---|---|
+| single | $\min_{i \in A, j \in B} d(i, j)$ |
+| complete | $\max_{i \in A, j \in B} d(i, j)$ |
+| average | mean of $d(i, j)$ over all pairs |
+| Ward | increase in $W$ (within-cluster sum of squares) from merging |
+
+- Works from **any** distance matrix: Euclidean, correlation, DTW.
+- The merge history is a tree (**dendrogram**). Cutting it at a height gives clusters, so $k$ can be chosen after fitting.
+
+## Hierarchical clustering: the code
+
+```{r}
+#| output: false
+set.seed(5)
+h_i  <- unlist(lapply(split(seq_len(nrow(info)), info$activity), sample, 10))
+hc   <- hclust(dist(U[h_i, ]), method = "ward.D2")
+short <- c(Walking = "W", Upstairs = "U", Downstairs = "D", Sitting = "Si",
+           Standing = "St", Lying = "L")
+```
+
+Ten windows per activity, standardized features, Ward linkage.
+
+## The dendrogram
+
+```{r}
+#| echo: false
+#| fig-height: 4.2
+dend <- as.dendrogram(hc)
+leaf_act <- as.character(info$activity[h_i])
+dend <- dendrapply(dend, function(n) {
+  if (is.leaf(n)) {
+    a <- leaf_act[as.integer(attr(n, "label"))]
+    attr(n, "nodePar") <- list(pch = 19, cex = 0.9, col = act_cols[[a]], lab.col = act_cols[[a]], lab.cex = 0.6)
+    attr(n, "label") <- short[[a]]
+  }
+  n
+})
+par(mar = c(1, 4, 1, 1))
+plot(dend, ylab = "merge height (Ward)", leaflab = "perpendicular")
+legend("topright", legend = acts, col = act_cols, pch = 19, bty = "n", cex = 1)
+```
+
+The highest merge joins moving with still windows. Below it, lying separates from upright.
+
+## Cutting the tree
+
+```{r}
+cut3 <- cutree(hc, k = 3)
+table(activity = info$activity[h_i], cluster = cut3)
+```
+
+Three clusters again: moving, upright still, lying.
+
+## Choosing the distance: DTW for the walking types
+
+Cluster 60 moving windows (20 walking, 20 upstairs, 20 downstairs) from their total-acceleration curves.
+
+```{r}
+#| cache: true
+dyn_i <- which(info$activity %in% acts[1:3])
+set.seed(4)
+s_i <- unlist(lapply(split(dyn_i, droplevels(info$activity[dyn_i])), sample, 20))
+D_d <- dtwDist(M2[s_i, ], step.pattern = symmetric1,
+               window.type = "sakoechiba", window.size = 8)
+D_e <- dist(M2[s_i, ])
+```
+
+## DTW versus Euclidean in hierarchical clustering {.smaller}
+
+```{r}
+#| echo: false
+ari_h <- sapply(c("average", "complete", "ward.D2"), function(lk) c(
+  Euclidean = adjustedRandIndex(cutree(hclust(D_e, lk), 3), info$activity[s_i]),
+  DTW       = adjustedRandIndex(cutree(hclust(as.dist(D_d), lk), 3), info$activity[s_i])))
+knitr::kable(round(ari_h, 2), caption = "ARI against the true labels, 3 clusters")
+```
+
+- With Euclidean distance, the clusters have almost nothing to do with walking type.
+- DTW helps with complete and Ward linkage, but without labels walking and stairs remain hard to split, even though DTW 1-NN separated them well.
+
+## Gaussian mixture models {.smaller}
+
+Assume each window's features come from one of $k$ normal distributions:
+
+$$
+f(\mathbf{u}) = \sum_{\ell=1}^{k} \pi_\ell \, N(\mathbf{u};\, \boldsymbol\mu_\ell, \boldsymbol\Sigma_\ell), \qquad \sum_\ell \pi_\ell = 1 .
+$$
+
+- Each cluster has its own center $\boldsymbol\mu_\ell$ and shape $\boldsymbol\Sigma_\ell$, so clusters can be stretched ellipses.
+- Assignment is **soft**: $P(\ell \mid \mathbf{u}_i) = \pi_\ell N(\mathbf{u}_i; \boldsymbol\mu_\ell, \boldsymbol\Sigma_\ell) / f(\mathbf{u}_i)$.
+- k-means is the special case with equal round clusters and hard assignment.
+
+## Fitting a mixture: EM
+
+The **EM algorithm** alternates two steps, like Lloyd's algorithm:
+
+1. **E-step**: compute each window's probabilities $P(\ell \mid \mathbf{u}_i)$ under the current parameters.
+2. **M-step**: update $\pi_\ell$, $\boldsymbol\mu_\ell$, $\boldsymbol\Sigma_\ell$ as probability-weighted proportions, means and covariances.
+
+- Each round increases the likelihood.
+- Because there is a likelihood, $k$ can be chosen by **BIC**, as we chose ARIMA orders.
+
+## A mixture on two features
+
+```{r}
+f2 <- data.frame(log_sd = log10(feat$sd_mag), mean_x = feat$mean_x)
+gm3 <- Mclust(f2, G = 3)
+table(activity = info$activity, cluster = gm3$classification)
+```
+
+```{r}
+#| echo: false
+unsure <- mean(apply(gm3$z, 1, max) < 0.9)
+tab_g3 <- table(info$activity, gm3$classification)
+sit_to_lying <- tab_g3["Sitting", which.max(tab_g3["Lying", ])]
+```
+
+The same three groups, except that `r sit_to_lying` sitting windows join lying. Only `r pct(unsure)` of windows have their largest cluster probability below 0.9.
+
+## The fitted mixture
+
+```{r}
+#| echo: false
+#| fig-height: 4.2
+ell <- bind_rows(lapply(1:3, function(l) {
+  mu <- gm3$parameters$mean[, l]; S <- gm3$parameters$variance$sigma[, , l]
+  th <- seq(0, 2 * pi, length.out = 100); e <- eigen(S)
+  pts <- t(mu + e$vectors %*% diag(sqrt(qchisq(0.95, 2) * e$values)) %*% rbind(cos(th), sin(th)))
+  tibble(log_sd = pts[, 1], mean_x = pts[, 2], cluster = factor(l))
+}))
+ggplot(cbind(f2, cluster = factor(gm3$classification)), aes(log_sd, mean_x, colour = cluster)) +
+  geom_point(size = 1, alpha = 0.4) +
+  geom_path(data = ell, linewidth = 0.9) +
+  scale_colour_manual(values = unname(act_cols[c(1, 4, 6)])) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(x = "log10 SD of total acceleration", y = "mean of x (g)", colour = "cluster")
+```
+
+Lines are 95% ellipses of each normal component. The components have very different shapes, which k-means cannot represent.
+
+## BIC does not stop at three
+
+```{r}
+#| echo: false
+#| fig-height: 3.6
+gm_all <- Mclust(f2, G = 1:9)
+bic_best <- apply(gm_all$BIC, 1, max, na.rm = TRUE)
+ggplot(tibble(k = 1:9, bic = bic_best), aes(k, bic)) +
+  geom_line(linewidth = 0.7, colour = "#2a78d6") + geom_point(size = 3, colour = "#2a78d6") +
+  scale_x_continuous(breaks = 1:9) +
+  labs(y = "BIC (higher is better in mclust)")
+```
+
+BIC keeps improving up to `r gm_all$G` components: more normals fit the curved, skewed groups better. The best statistical fit and the most useful grouping are different questions.
+
+## Clustering results side by side
+
+```{r}
+#| echo: false
+cl_tab <- tibble(
+  Method = c("k-means, k = 3", "k-means, k = 6", "Hierarchical (Ward), k = 3, 60 windows",
+             "Gaussian mixture, k = 3, two features", paste0("Gaussian mixture, BIC choice (k = ", gm_all$G, ")")),
+  ARI = c(adjustedRandIndex(km[[2]]$cluster, info$activity),
+          adjustedRandIndex(km[[5]]$cluster, info$activity),
+          adjustedRandIndex(cut3, info$activity[h_i]),
+          adjustedRandIndex(gm3$classification, info$activity),
+          adjustedRandIndex(gm_all$classification, info$activity)))
+cl_tab$ARI <- round(cl_tab$ARI, 2)
+knitr::kable(cl_tab)
+```
+
+ARI is against the six activity labels, which no method saw.
+
+## What the clustering showed
+
+- Every method found the same three groups: moving, upright and still, lying.
+- The silhouette picked $k = 3$, while BIC asked for many more groups. The choice of $k$ depends on the criterion.
+- k-means found a split we never labeled: people lie in different orientations.
+- With the wrong distance, the walking types were not separated at all.
+
+## A harder case: kinds of walkers
+
+- Keep only the walking windows and describe each of the 30 people by the median of four gait features.
+- **Cadence** (steps per minute), **intensity** (SD of total acceleration), **regularity** (`acf_step`) and **sway** (SD on $y$ divided by SD on $x$: horizontal relative to vertical movement).
+- Nobody has labeled "kinds of walkers", so there is nothing to check the clusters against.
+- Are there groups of walkers, and how many?
+
+## Building the table of walkers {.smaller}
+
+```{r}
+#| output: false
+w_i <- which(info$activity == "Walking")
+cadence <- apply(mag[w_i, ], 1, function(v) {
+  p <- spec.pgram(v, taper = 0, detrend = TRUE, pad = 7, plot = FALSE)  # finer frequency grid
+  f <- fs * p$freq; ok <- f > 0.8 & f < 3                               # step range in Hz
+  60 * f[ok][which.max(p$spec[ok])]                                      # Hz to steps per minute
+})
+gait <- data.frame(user = info$user[w_i], cadence = cadence,
+                   intensity  = feat$sd_mag[w_i], regularity = feat$acf_step[w_i],
+                   sway = apply(Y[w_i, ], 1, sd) / apply(X[w_i, ], 1, sd))
+walkers <- aggregate(. ~ user, data = gait, FUN = median)   # one row per person
+V <- scale(walkers[, -1])
+```
+
+`pad = 7` adds zeros to each window before the periodogram, so the peak is read on a grid 8 times finer than $50/128$ Hz.
+
+## Thirty walkers
+
+```{r}
+#| echo: false
+#| fig-height: 4.2
+ggplot(walkers, aes(cadence, intensity)) +
+  geom_point(colour = "#2a78d6", size = 3, alpha = 0.7) +
+  geom_text(aes(label = user), size = 4, colour = "#444444", nudge_x = 0.9, hjust = 0) +
+  labs(x = "cadence (steps per minute)", y = "intensity (SD of total acceleration, g)")
+```
+
+Each point is one person (labeled by user number). The people spread out in a single cloud, with no gaps.
+
+## Three ways to choose $k$: the code {.smaller}
+
+The **gap statistic** compares $\log W_k$ with its value on reference data that has no clusters, and picks the smallest $k$ whose gap is within one standard error of the next.
+
+```{r}
+#| output: false
+#| cache: true
+set.seed(1)
+km_w   <- lapply(2:8, function(k) kmeans(V, k, nstart = 50))
+sil_w  <- sapply(km_w, function(m) mean(silhouette(m$cluster, dist(V))[, 3]))
+W_w    <- c(kmeans(V, 1)$tot.withinss, sapply(km_w, function(m) m$tot.withinss))
+gap_w  <- clusGap(V, kmeans, K.max = 8, B = 200, nstart = 20, verbose = FALSE)
+k_gap  <- maxSE(gap_w$Tab[, "gap"], gap_w$Tab[, "SE.sim"], method = "firstSEmax")
+```
+
+## Three ways to choose $k$: the results
+
+```{r}
+#| echo: false
+#| fig-height: 3.6
+crit <- function(d, ylab, mark = NULL) {
+  p <- ggplot(d, aes(k, value)) + geom_line(linewidth = 0.7, colour = "#2a78d6") +
+    geom_point(size = 2.5, colour = "#2a78d6") + scale_x_continuous(breaks = 1:8) +
+    labs(y = NULL, title = ylab) + theme(plot.title = element_text(size = 13))
+  if (!is.null(mark)) p <- p + geom_point(data = d[d$k == mark, ], size = 5, shape = 21,
+                                          colour = "black", stroke = 1.2)
+  p
+}
+(crit(tibble(k = 2:8, value = sil_w), "mean silhouette") +
+   geom_hline(yintercept = max(sil), linetype = "dashed", colour = "grey40") +
+   annotate("text", x = 8, y = max(sil), label = "activity windows", vjust = -0.5, hjust = 1, size = 3.5) +
+   coord_cartesian(ylim = c(0, 0.68))) +
+  crit(tibble(k = 1:8, value = W_w), "within-cluster SS, W") +
+  crit(tibble(k = 1:8, value = gap_w$Tab[, "gap"]), "gap statistic", mark = k_gap)
+```
+
+The dashed line is the best silhouette for the activity windows. The circled point is the gap statistic's choice.
+
+## Reading the three criteria
+
+- **Silhouette:** between `r round(min(sil_w), 2)` and `r round(max(sil_w), 2)` for every $k$, with no clear peak. The activity windows reached `r round(max(sil), 2)`.
+- **Elbow:** $W$ falls smoothly. There is no bend to point at.
+- **Gap statistic:** picks $k =$ `r k_gap`, that is, no clusters at all.
+- The three criteria do not agree on a $k$, and none of them sees strong groups.
+
+## Are the groups stable? {.smaller}
+
+Refit k-means on bootstrap samples of the rows and compare the new clusters with the clusters from the full data (ARI, 1 = the same groups).
+
+```{r}
+#| cache: true
+stability <- function(V, k, B = 200) {
+  full <- kmeans(V, k, nstart = 50)$cluster
+  mean(replicate(B, {
+    i <- unique(sample(nrow(V), replace = TRUE))       # rows in the bootstrap sample
+    cl <- kmeans(V[i, ], k, nstart = 20)
+    adjustedRandIndex(full[i], cl$cluster)
+  }))
+}
+set.seed(2)
+stab_w <- sapply(setNames(2:5, paste0("walkers_k", 2:5)), function(k) stability(V, k))
+stab_a <- stability(U[sample(nrow(U), 300), ], 3, B = 100)       # activity windows, k = 3
+round(c(stab_w, activity_k3 = stab_a), 2)
+```
+
+## Are the groups stable? What to read
+
+- For the walkers, a small change in who is in the sample moves people between clusters: stability is between `r round(min(stab_w), 2)` and `r round(max(stab_w), 2)`.
+- For the activity windows with $k = 3$ it is `r round(stab_a, 2)`: the same groups come back every time.
+- Clusters that change with the sample are not something to interpret.
+
+## If groups are needed anyway {.smaller}
+
+```{r}
+#| echo: false
+set.seed(1)
+km3_w <- kmeans(V, 3, nstart = 50)
+cent <- aggregate(walkers[, -1], list(cluster = km3_w$cluster), mean)
+cent$people <- as.vector(table(km3_w$cluster))
+knitr::kable(cent, digits = c(0, 1, 3, 3, 2, 0))
+```
+
+- k-means will always return $k$ groups, even when the data have none.
+- Here the three groups cut one cloud into slices, such as slower and gentler walkers versus faster and harder ones.
+- If a report needs groups, pick $k$ for the purpose, describe the centers, and state that the structure is weak.
+
+# Summary
+
+## Classification and clustering {.smaller}
+
+| | Classification | Clustering |
+|---|---|---|
+| Methods here | logistic regression, random forest, 1-NN with DTW | k-means, hierarchical, Gaussian mixture |
+| Key choice | features or distance, and a split by person | features, distance and $k$ |
+| Scored by | accuracy, $F_1$ on new people | silhouette, BIC; ARI if labels exist |
+| On this data | `r pct(acc(pred_ml, df$activity[te]))` (logistic) to `r pct(acc(nn_dtw, truth))` (DTW 1-NN) correct on new people | three clear groups out of six activities |
+
+## Self-check
+
+1. Why must the test set hold out people rather than random windows?
+2. Why can a flat window be the Euclidean nearest neighbor of a walking window?
+3. Fill in the DTW table for $a = (1, 3)$ and $b = (1, 1, 3)$.
+4. k-means with $k=6$ split lying in two. Is that an error?
+
+## Answers {.smaller}
+
+1. Windows from one person and one bout are nearly copies, so a random split tests memory and overstates accuracy on new people.
+2. Euclidean distance compares the same time points. Two out-of-step walking windows differ by about twice the step size at many points; a flat line differs by one step size.
+3. $D = \begin{pmatrix} 0 & 0 & 2 \\ 2 & 2 & 0 \end{pmatrix}$, so $d_{DTW} = 0$.
+4. Not by itself. The clusters follow the features, and posture while lying differs by person. Whether that split is useful depends on the question.
