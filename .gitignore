@@ -37,7 +37,6 @@ slides/03-regression/03b-regression-lagged-applications.qmd
 slides/03-regression/03c-regression-predictors-applications.qmd
 slides/12-ML/12b-ML-applications.qmd
 /syllabus
-/slides/13-spectral
 references/tsa3.pdf
 
 # final presentations: keep students' rendered slides, never the downloaded data
@@ -46,3 +45,4 @@ references/tsa3.pdf
 /slides/14-classification-clustering/14-classification-clustering_cache
 /slides/14-classification-clustering/14-classification-clustering_files
 /slides/15-review/15-review_files
+/slides/13-spectral/13-spectral_files
