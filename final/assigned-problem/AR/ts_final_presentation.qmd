@@ -1,0 +1,1193 @@
+---
+title: "Time Series Final 2026"
+subtitle: "NFL Score Predictions"
+author: "Austin Reszel"
+format: revealjs
+scrollable: true
+embed-resources: true
+---
+
+## Outline
+
+- Problem
+- Data Cleaning / Feature Creation
+- Fitting Models
+- Results
+- Predicting the Bills' Remaining Games
+- Conclusions
+
+
+# Problem/Goals
+
+## Problem
+
+- Using a variety of information about NFL games played since 1999, how can we predict the final result of each game? Our final margins are published, and we would like to have evidence behind them.
+
+- Can we use the time series framework to outperform the betting line?
+
+- Which features are most important in terms of predicting the final score?
+
+- We will also predict the remainder of the Bills games using the models we create.
+
+## Goals
+
+- Compare the model performance to the spread and average result across the entire training period.
+
+- If our models cannot perform better than the spread, identify additional data that could be collected to improve them.
+
+- Give strong evidence that the Bills will win the rest of their games.
+
+# Data Cleaning / Feature Creation
+
+## The data
+```{r}
+#| echo: false
+library(tidyverse)
+library(xgboost)
+library(fpp3)
+library(ranger)
+library(rpart)
+library(missRanger)
+
+rmse <- function(actual, pred) sqrt(mean((actual - pred)^2))
+mae <- function(actual, pred) mean(abs(actual-pred))
+win_accuracy <- function(actual, pred) {
+  mean(sign(actual) == sign(pred)) * 100
+}
+
+games_in <- read_csv("https://raw.githubusercontent.com/nflverse/nfldata/master/data/games.csv",
+                  show_col_types = FALSE) |>
+  select(game_id, season, week, game_type, gameday, home_team, away_team, location,
+         home_score, away_score, result, home_rest, away_rest, div_game,
+         roof, surface, temp, wind, home_qb_name, away_qb_name,
+         home_coach, away_coach, spread_line)
+
+games <- games_in[games_in$season >= 2010,]
+
+games$home_team <-as.factor(games$home_team)
+games$away_team <-as.factor(games$away_team)
+
+games <- games %>%
+  mutate(winner = case_when(
+    result > 0 ~ "Home",
+    result < 0 ~ "Away",
+    result == 0 ~ "Draw" 
+  ))
+
+games$winner <- as.factor(games$winner)
+
+read_pbp <- function(season) {
+  read_csv(paste0("https://github.com/nflverse/nflverse-data/releases/download/pbp/play_by_play_",
+                  season, ".csv.gz"),
+           col_select = c(game_id, season, week, posteam, defteam, play_type, epa, success),
+           show_col_types = FALSE)
+}
+
+pbp_in <- map(2010:2026, read_pbp) |> list_rbind()
+pbp <- pbp_in
+```
+
+- There are two data sets - info for each game and play-by-play info within each game. The data starts in 1999, but we will only work from 2010 onward.
+
+- Within the main data set, each row includes into for each game: season, week, the home and away teams, home and away score, overall result, number of days of rest for each team, weather information, stadium information, home and away quarterbacks and coaches, and the betting spread.
+
+- Within the play-by-play data set, each row contains information about each play within each game: season, week, home and away teams, type of play, EPA (expected points added), and play success (measured by positive EPA).
+
+- Almost none of this information can be immediately fed into a model.
+
+## Cleaning Data
+
+Several changes needed to be made:
+
+- Fixing codes for teams that have relocated. For example, the Rams moved from St. Louis to Los Angeles, and the data set has them coded in 2 different ways.
+
+- There were some missing values for the weather variables. If these were due to a dome or closed roof, we impute values of 72 degrees for temperature and 0 mph for wind. Otherwise, we let the models deal with the missingness.
+
+- There were also some extremely high values of wind, which may be data entry errors. There is no record of an NFL game with 70 mph winds.
+```{r, results='hide'}
+#| echo: false
+unique(games$home_team)
+
+games <- games %>%
+  mutate(home_team = case_when(
+    home_team == "STL"  ~ "LA",
+    home_team == "SD" ~ "LAC",
+    home_team == "OAK" ~ "LV",
+    .default = home_team
+  ))
+
+games <- games %>%
+  mutate(away_team = case_when(
+    away_team == "STL"  ~ "LA",
+    away_team == "SD" ~ "LAC",
+    away_team == "OAK" ~ "LV",
+    .default = away_team
+  ))
+
+
+names(which(colSums(is.na(games[games$gameday < '2026-11-24',])) > 0))
+names(which(colSums(is.na(games)) > 0))
+
+```
+
+```{r}
+#| echo: true
+games %>%
+  group_by(roof) %>%
+  summarise(
+    na_count = sum(is.na(temp)),
+    total_obs = n(),
+    na_pct = mean(is.na(temp)) * 100
+  )
+
+games %>%
+  group_by(roof) %>%
+  summarise(
+    na_count = sum(is.na(wind)),
+    total_obs = n(),
+    na_pct = mean(is.na(wind)) * 100
+  )
+
+head(sort(games$temp, decreasing = TRUE), 5)
+head(sort(games$temp, decreasing = FALSE), 5)
+
+head(sort(games$wind, decreasing = TRUE), 5)
+head(sort(games$wind, decreasing = FALSE), 5)
+
+# search shows these values are likely errors
+games$wind[games$wind >= 70] <- NA
+
+games <- games |>
+  mutate(
+    temp = if_else(roof %in% c("dome","closed") & is.na(temp), 72, temp),
+    wind = if_else(roof %in% c("dome","closed") & is.na(wind), 0, wind)
+  )
+```
+
+
+## Creating features
+```{r, results='hide'}
+#| echo: false
+# create some new features #
+games <- games %>%
+  group_by(season, week) %>%
+  mutate(cumulative_week = cur_group_id()) %>%
+  ungroup() %>%
+  arrange(season, week)
+
+team_data <- bind_rows(
+  games %>%
+    transmute(
+      season, week, cumulative_week,
+      team = home_team,
+      qb = home_qb_name,
+      score_value = home_score,
+      allowed_value = away_score
+    ),
+  games %>%
+    transmute(
+      season, week, cumulative_week,
+      team = away_team,
+      qb= away_qb_name,
+      score_value = away_score,
+      allowed_value = home_score
+    )
+) %>%
+  arrange(team, cumulative_week) %>%
+  group_by(team) %>%
+  mutate(
+    avg_score_previous3 = rowMeans(cbind(
+      lag(score_value, 1),
+      lag(score_value, 2),
+      lag(score_value, 3)
+    ), na.rm = TRUE),
+    
+    avg_allowed_previous3 = rowMeans(cbind(
+      lag(allowed_value, 1),
+      lag(allowed_value, 2),
+      lag(allowed_value, 3)
+    ), na.rm = TRUE),
+    
+    avg_score_previous6 = rowMeans(cbind(
+      lag(score_value, 1),
+      lag(score_value, 2),
+      lag(score_value, 3),
+      lag(score_value, 4),
+      lag(score_value, 5),
+      lag(score_value, 6)
+    ), na.rm = TRUE),
+    
+    avg_allowed_previous6 = rowMeans(cbind(
+      lag(allowed_value, 1),
+      lag(allowed_value, 2),
+      lag(allowed_value, 3),
+      lag(allowed_value, 4),
+      lag(allowed_value, 5),
+      lag(allowed_value, 6)
+    ), na.rm = TRUE)
+  ) %>%
+  mutate(across(starts_with("avg_"), ~ ifelse(is.nan(.x), NA, .x))) %>%
+  ungroup() %>%
+  arrange(season, team, week) %>%
+  group_by(team,season) %>%
+  mutate(
+    first_qb = first(qb[!is.na(qb)]),
+    same_as_first_qb = as.integer(qb==first_qb)
+  ) %>%
+  ungroup() 
+  
+games <- games %>%
+  left_join(
+    team_data %>%
+      select(season, week, team, avg_score_previous3, avg_allowed_previous3,
+             avg_score_previous6, avg_allowed_previous6, same_as_first_qb) %>%
+      rename(home_team = team, home_score_avg3 = avg_score_previous3,
+             home_allowed_avg3 = avg_allowed_previous3, home_score_avg6 = avg_score_previous6,
+             home_allowed_avg6 = avg_allowed_previous6,home_same_first_qb = same_as_first_qb ),
+    by = c("season", "week", "home_team")
+  ) %>%
+  left_join(
+    team_data %>%
+      select(season, week, team, avg_score_previous3, avg_allowed_previous3,
+             avg_score_previous6, avg_allowed_previous6, same_as_first_qb) %>%
+      rename(away_team = team, away_score_avg3 =avg_score_previous3,
+             away_allowed_avg3 = avg_allowed_previous3, away_score_avg6 = avg_score_previous6,
+             away_allowed_avg6 = avg_allowed_previous6, away_same_first_qb = same_as_first_qb),
+    by = c("season", "week", "away_team")
+  )
+
+unique(pbp$posteam)
+pbp %>%
+  summarise(across(everything(), ~ sum(is.na(.))))
+
+pbp_clean <- pbp %>%
+  filter(!is.na(game_id),
+         !is.na(posteam),
+         !is.na(defteam),
+         !is.na(epa))
+
+avg_pbp <- pbp_clean %>%
+  filter(play_type %in% c("pass", "run"), !is.na(epa), !is.na(posteam)) %>%
+  group_by(game_id, season, week, posteam, defteam) %>%
+  summarise(mean_epa_off = mean(epa, na.rm = TRUE),
+            mean_success_rate = mean(success, na.rm=TRUE), 
+            .groups = "drop") %>%
+  arrange(season, week, game_id)
+
+avg_pbp <- avg_pbp %>%
+  group_by(season, week) %>%
+  mutate(cumulative_week = cur_group_id()) %>%
+  ungroup() %>%
+  arrange(season, week)
+
+games <- games |>
+  left_join(
+    avg_pbp |>
+      select(game_id, posteam, mean_epa_off, mean_success_rate) |>
+      rename(
+        home_team = posteam,
+        home_avg_off_epa = mean_epa_off,
+        home_avg_off_success = mean_success_rate
+      ),
+    by = c("game_id", "home_team")
+  ) |>
+  left_join(
+    avg_pbp |>
+      select(game_id, posteam, mean_epa_off, mean_success_rate) |>
+      rename(
+        away_team = posteam,
+        away_avg_off_epa = mean_epa_off,
+        away_avg_off_success = mean_success_rate
+      ),
+    by = c("game_id", "away_team")
+  )
+
+missing_game_ids <- games %>%
+  anti_join(pbp, by = "game_id") %>%
+  distinct(game_id)
+
+head(missing_game_ids)
+
+epa_team_data <- bind_rows(
+  games %>%
+    transmute(
+      game_id,
+      team = home_team,
+      avg_off_epa = home_avg_off_epa,
+      avg_def_epa = away_avg_off_epa,
+      avg_off_success = home_avg_off_success,
+      avg_def_success = away_avg_off_success
+    ),
+  games %>%
+    transmute(
+      game_id,
+      team = away_team,
+      avg_off_epa = away_avg_off_epa,
+      avg_def_epa = home_avg_off_epa,
+      avg_off_success = away_avg_off_success,
+      avg_def_success = home_avg_off_success
+    )
+) %>%
+  arrange(team, game_id) %>%
+  group_by(team) %>%
+  mutate(
+    avg_off_epa_prev3 = rowMeans(cbind(
+      lag(avg_off_epa, 1), lag(avg_off_epa, 2), lag(avg_off_epa, 3)
+    ), na.rm = TRUE),
+    
+    avg_off_epa_prev6 = rowMeans(cbind(
+      lag(avg_off_epa, 1), lag(avg_off_epa, 2), lag(avg_off_epa, 3),
+      lag(avg_off_epa, 4), lag(avg_off_epa, 5), lag(avg_off_epa, 6)
+    ), na.rm = TRUE),
+    
+    avg_off_success_prev6 = rowMeans(cbind(
+      lag(avg_off_success, 1), lag(avg_off_success, 2),
+      lag(avg_off_success, 3), lag(avg_off_success, 4),
+      lag(avg_off_success, 5), lag(avg_off_success, 6)
+    ), na.rm = TRUE),
+    
+    avg_def_epa_prev3 = rowMeans(cbind(
+      lag(avg_def_epa, 1), lag(avg_def_epa, 2), lag(avg_def_epa, 3)
+    ), na.rm = TRUE),
+    
+    avg_def_epa_prev6 = rowMeans(cbind(
+      lag(avg_def_epa, 1), lag(avg_def_epa, 2), lag(avg_def_epa, 3),
+      lag(avg_def_epa, 4), lag(avg_def_epa, 5), lag(avg_def_epa, 6)
+    ), na.rm = TRUE),
+    
+    avg_def_success_prev6 = rowMeans(cbind(
+      lag(avg_def_success, 1), lag(avg_def_success, 2),
+      lag(avg_def_success, 3), lag(avg_def_success, 4),
+      lag(avg_def_success, 5), lag(avg_def_success, 6)
+    ), na.rm = TRUE)
+  ) %>%
+  ungroup() %>%
+  mutate(across(starts_with("avg_"), ~ na_if(.x, NaN)))
+
+games <- games %>%
+  left_join(
+    epa_team_data %>%
+      select(game_id, team, avg_off_epa_prev3, avg_def_epa_prev3,
+             avg_off_epa_prev6, avg_def_epa_prev6,
+             avg_off_success_prev6, avg_def_success_prev6) %>%
+      rename(home_team = team, home_off_epa_prev3 = avg_off_epa_prev3,
+             home_def_epa_prev3 = avg_def_epa_prev3, home_off_epa_prev6 = avg_off_epa_prev6,
+             home_def_epa_prev6 = avg_def_epa_prev6, home_off_success_prev6 = avg_off_success_prev6,
+             home_def_success_prev6 = avg_def_success_prev6),
+    by = c("game_id", "home_team")
+  ) %>%
+  left_join(
+    epa_team_data %>%
+      select(game_id,team, avg_off_epa_prev3, avg_def_epa_prev3,
+             avg_off_epa_prev6, avg_def_epa_prev6,
+             avg_off_success_prev6, avg_def_success_prev6) %>%
+      rename(away_team = team, away_off_epa_prev3 = avg_off_epa_prev3,
+             away_def_epa_prev3 = avg_def_epa_prev3, away_off_epa_prev6 = avg_off_epa_prev6,
+             away_def_epa_prev6 = avg_def_epa_prev6, away_off_success_prev6 = avg_off_success_prev6,
+             away_def_success_prev6 = avg_def_success_prev6),
+    by = c("game_id", "away_team")
+  )
+
+games <- games |> mutate(
+  rest_diff   = home_rest - away_rest,
+  net_epa_6   = (home_off_epa_prev6 - home_def_epa_prev6) -
+    (away_off_epa_prev6 - away_def_epa_prev6),
+  net_score_6 = (home_score_avg6 - home_allowed_avg6) -
+    (away_score_avg6 - away_allowed_avg6),
+  net_success_diff = (home_off_success_prev6 - home_def_success_prev6) -
+    (away_off_success_prev6 - away_def_success_prev6)
+)
+```
+
+We create several features that can be used in the time series models, based of lagged values from prior games. These include:
+
+- Difference in days of rest
+- Having same QB as week 1
+- Avg. points scored/allowed from prior 6 games
+- Avg. offensive/defensive epa from prior 6 games
+- Avg. offensive/defensive play success from prior 6 games
+- Average net EPA/score/success difference from prior 6 games
+
+## Lots of noise
+```{r}
+#| echo: false
+selected_teams <- c("BUF", "NYJ", "NE")
+team_data$result <- team_data$score_value - team_data$allowed_value
+
+avg_score <- team_data |>
+  filter(team %in% selected_teams) |>
+  group_by(team, season, week, cumulative_week) |>
+  drop_na()
+
+season_breaks <- avg_score |>
+  group_by(season) |>
+  summarise(
+    midpoint = mean(cumulative_week, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  arrange(season) |>
+  slice(seq(1, n(), by = 4))
+
+ggplot(avg_score, aes(
+  x = cumulative_week,
+  y = result,
+  color = qb,
+  group = interaction(team, season)
+)) +
+  geom_line(linewidth = 0.8) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  facet_wrap(~team, ncol = 3) +
+  scale_color_manual(values = c(
+    "Josh Allen" = "blue",
+    "Tom Brady" = "red"
+  )) +
+  scale_x_continuous(
+    breaks = season_breaks$midpoint,
+    labels = season_breaks$season
+  ) +
+  labs(
+    x = "Season",
+    y = "Score Difference",
+    color = "Quarterback"
+  ) +
+  theme_minimal()
+
+```
+
+## Dependencies are not obvious
+
+```{r}
+buf_results <- team_data |>
+  filter(team == "BUF" & !is.na(result)) |>
+  arrange(cumulative_week) |>
+  pull(result)
+
+acf(
+  buf_results,
+  main = "ACF of Buffalo Bills Game Results",
+  lag.max = 20
+)
+
+pacf(
+  buf_results,
+  main = "PACF of Buffalo Bills Game Results",
+  lag.max = 20
+)
+
+```
+
+## Visualizing some features
+
+```{r}
+scatter_data <- games |>
+  select(
+    result,
+    rest_diff,
+    net_epa_6,
+    net_score_6,
+    net_success_diff
+  ) |>
+  pivot_longer(
+    cols = c(rest_diff, net_epa_6, net_score_6, net_success_diff),
+    names_to = "feature",
+    values_to = "value"
+  ) |>
+  drop_na()
+
+ggplot(scatter_data, aes(x = value, y = result)) +
+  geom_point(alpha = 0.35, color = "steelblue") +
+  geom_smooth(method = "lm", se = TRUE, color = "red") +
+  facet_wrap(~feature, scales = "free_x") +
+  labs(
+    x = "Feature Value",
+    y = "Final Score Difference (Home - Away)",
+    title = "Relationship Between Game Features and Final Score Difference"
+  ) +
+  theme_minimal()
+```
+
+## Visualizing score differences 
+
+```{r}
+games_completed <- games[!is.na(games$result),]
+
+ggplot(games_completed, aes(x = result)) +
+  geom_histogram(bins = 60, fill = "#2a78d6") +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  labs(
+    title = "Distribution of NFL Game Point Differentials",
+    x = "Home Score - Away Score",
+    y = "Number of Games"
+  ) +
+  theme_minimal()
+```
+
+# Fitting the models
+
+## Types of models
+- We will fit two models: XGBoost and random forest
+
+- We will allow XGBoost to handle the missing data on its own.
+
+- We use the missRanger package to handle the missing data in the random forest.
+
+- Why not some other more standard time series models?
+
+-- Non-regular seasonal period, irregular time period, NFL teams experience drastic changes over time that affect the underlying process, non-linear relationships, many interactions between factors, etc.
+
+## Training/Testing Decisions
+
+- We will train on the data from the 2010-11 to 2023-24 seasons. We will test on the 2024-25 and 2025-26 seasons.
+
+- For tuning the models, we fit up to and validate on each of the 2020-21 through 2023-24 seasons. This gives us 4 validation blocks to determine which models settings are best.
+
+```{r}
+#| echo: true
+train_end <- as.Date('2024-03-01')
+valid_start <- as.Date('2020-08-01')
+
+val_blocks <- list(c("2020-08-01", "2021-03-01"),
+                   c("2021-08-01", "2022-03-01"),
+                   c("2022-08-01", "2023-03-01"),
+                   c("2023-08-01", "2024-03-01"))
+
+tr <- games |> filter(gameday <= train_end)
+te <- games |> filter(gameday > train_end, !is.na(result))
+
+xs <- c("rest_diff", "home_score_avg6",
+        "home_allowed_avg6", "home_same_first_qb",
+        "away_score_avg6", "away_allowed_avg6", "away_same_first_qb",
+        "home_off_epa_prev6", "home_def_epa_prev6",
+        "away_off_epa_prev6", "away_def_epa_prev6", "net_epa_6", "net_score_6",
+        "home_off_success_prev6", "home_def_success_prev6", "away_off_success_prev6",
+        "away_def_success_prev6", "net_success_diff")
+```
+
+## Tuning XGBoost: Simpler Tuning
+
+- We will initially consider several different levels of maximum depth. We also do a much more involved tuning with a wide variety of settings to see if that improves the model in terms of RMSE on the validation blocks.
+
+```{r}
+#| echo: true
+set.seed(123)
+tune_one <- function(depth, eta = 0.05, max_rounds = 500) {
+  logs <- lapply(val_blocks, function(b) {
+    s <- as.Date(b[1])
+    e <- as.Date(b[2])
+    trn <- tr |> filter(gameday < s)
+    val <- tr |> filter(gameday >= s, gameday <= e)
+    
+    d1 <- xgb.DMatrix(as.matrix(trn[, xs]), label = trn$result)
+    d2 <- xgb.DMatrix(as.matrix(val[, xs]), label = val$result)
+    f <- xgb.train(
+      params = list(
+        objective = "reg:squarederror",
+        eta = eta,
+        max_depth = depth,
+        subsample = 0.8,
+        colsample_bytree = 0.8
+      ),
+      data = d1,
+      nrounds = max_rounds,
+      evals = list(train = d1, val = d2),
+      verbose = 0
+    )
+    attributes(f)$evaluation_log
+  })
+  train_curve <- sapply(logs, function(x) x$train_rmse)
+  val_curve <- sapply(logs, function(x) x$val_rmse)
+  mean_train <- rowMeans(train_curve)
+  mean_val <- rowMeans(val_curve)
+  best <- which.min(mean_val)
+  tibble(
+    depth = depth,
+    best_rounds = best,
+    train_rmse = mean_train[best],
+    cv_rmse = mean_val[best]
+  )
+}
+
+tuning <- bind_rows(
+  lapply(c(2, 3, 4, 5, 6), tune_one)
+)
+
+tuning |> arrange(cv_rmse)
+```
+
+
+## Tuning XGBoost: Simpler Tuning
+
+```{r}
+tuning |>
+  mutate(model = paste0("Depth ", depth)) |>
+  pivot_longer(
+    cols = c(train_rmse, cv_rmse),
+    names_to = "Dataset",
+    values_to = "RMSE"
+  ) |>
+  ggplot(aes(x = model, y = RMSE, fill = Dataset)) +
+  geom_col(position = "dodge") +
+  labs(
+    title = "Simpler XGBoost Models: Training vs. Validation RMSE",
+    x = "Maximum Depth",
+    y = "RMSE",
+    fill = "Dataset"
+  ) +
+  theme_minimal()
+```
+
+## Tuning XGBoost: More Involved Tuning
+```{r}
+#| echo: true
+folds <- lapply(val_blocks, function(b) {
+  s <- as.Date(b[1])
+  e <- as.Date(b[2])
+  
+  trn <- tr |> filter(gameday < s, !is.na(result))
+  val <- tr |> filter(gameday >= s, gameday <= e, !is.na(result))
+  list(
+    d1 = xgb.DMatrix(as.matrix(trn[, xs]), label = trn$result),
+    d2 = xgb.DMatrix(as.matrix(val[, xs]), label = val$result)
+  )
+})
+
+cv_xgb <- function(params, max_rounds = 1500) {
+  curves <- lapply(folds, function(f) {
+    m <- xgb.train(
+      params = c(list(objective = "reg:squarederror"), params),
+      data = f$d1,
+      nrounds = max_rounds,
+      evals = list(
+        train = f$d1,
+        val = f$d2
+      ),
+      verbose = 0
+    )
+    attributes(m)$evaluation_log
+  })
+  train_curves <- sapply(curves, function(x) x$train_rmse)
+  val_curves <- sapply(curves, function(x) x$val_rmse)
+  
+  mean_train <- rowMeans(train_curves)
+  mean_val <- rowMeans(val_curves)
+  
+  best <- which.min(mean_val)
+  
+  tibble(
+    best_rounds = best,
+    train_rmse = mean_train[best],
+    cv_rmse = mean_val[best],
+    rmse_gap = mean_val[best] - mean_train[best]
+  )
+}
+
+set.seed(2026)
+
+grid <- crossing(
+  max_depth        = c(2, 3, 4),
+  eta              = 0.02,
+  min_child_weight = c(10, 30),
+  subsample        = c(0.7, 0.9),
+  colsample_bytree = c(0.7, 1),
+  lambda           = c(1, 10)
+)
+
+
+results_tune <- grid |>
+  mutate(
+    cv_rmse = NA_real_,
+    train_rmse = NA_real_,
+    best_rounds = NA_integer_
+  )
+
+for (i in seq_len(nrow(grid))) {
+  r <- cv_xgb(as.list(grid[i, ]))
+  results_tune$cv_rmse[i] <- r$cv_rmse
+  results_tune$train_rmse[i] <- r$train_rmse
+  results_tune$best_rounds[i] <- r$best_rounds
+}
+
+results_tune <- results_tune |>
+  arrange(cv_rmse)
+
+results_tune |> 
+  select(max_depth, eta, min_child_weight,
+         train_rmse, cv_rmse) |>
+  head(10)
+
+```
+
+## Tuning XGBoost: More Involved Tuning
+```{r}
+results_tune |>
+  slice_head(n = 10) |>
+  mutate(model = factor(row_number())) |>
+  pivot_longer(
+    cols = c(train_rmse, cv_rmse),
+    names_to = "Dataset",
+    values_to = "RMSE"
+  ) |>
+  ggplot(aes(x = model, y = RMSE, fill = Dataset)) +
+  geom_col(position = "dodge") +
+  labs(
+    title = "XGBoost: Training vs. Validation RMSE",
+    x = "Top 10 Models",
+    y = "RMSE",
+    fill = "Dataset"
+  ) +
+  theme_minimal()
+
+```
+
+## Tuning XGBoost: Takeaways
+
+- Adding more depth or adjusting other model parameters provides little improvement to the validation RMSE. 
+
+- We will stick with a less complex model, with a max depth of 3 and other default settings. 
+
+- Not included in presentation: reducing the amount of covariates significantly (to only include the net features and difference in days of rest) led to only minor (0.1-0.2) increases in RMSE. Tuning on a variety of combinations of features may be worthwhile, but time consuming.
+
+## Tuning Random Forest
+
+- The random forest model will be tuned in a similar way. The missRanger() package allows us to use the random forest framework with an iterative process to predict the missing values and impute them. For simplicity, we do not tune this step.
+
+```{r}
+#| echo: true
+all_rows <- tr
+
+prepare_folds <- function(imp_num_trees = 100, imp_k = 5) {
+  lapply(val_blocks, function(b) {
+    s <- as.Date(b[1])
+    e <- as.Date(b[2])
+    trn <- tr |> filter(gameday < s)
+    val <- tr |> filter(gameday >= s, gameday <= e)
+    train_imp <- trn |> select(all_of(xs))
+    val_imp <- val |> select(all_of(xs))
+    imp <- missRanger(
+      train_imp,
+      pmm.k = imp_k,
+      num.trees = imp_num_trees,
+      keep_forests = TRUE,
+      seed = 123,
+      verbose = 0
+    )
+    x_train <- imp$data
+    x_val <- predict(
+      imp,
+      newdata = val_imp,
+      seed = 123,
+      verbose = 0
+    )
+    list(
+      train = data.frame(result = trn$result, x_train),
+      val = data.frame(result = val$result, x_val)
+    )
+  })
+}
+
+prepared_folds <- prepare_folds()
+
+rf_grid <- expand.grid(
+  num_trees = c(300,500),
+  mtry = c(2, 4, 6),
+  min_node_size = c(3, 5, 10)
+)
+
+tune_rf <- function(mtry, min_node_size, num_trees, folds) {
+  info <- lapply(folds, function(f) {
+    rf <- ranger(
+      formula = reformulate(xs, response = "result"),
+      data = f$train,
+      num.trees = num_trees,
+      mtry = mtry,
+      min.node.size = min_node_size,
+      seed = 123
+    )
+    train_pred <- predict(rf, data = f$train)$predictions
+    val_pred <- predict(rf, data = f$val)$predictions
+    tibble(
+      train_rmse = rmse(f$train$result, train_pred),
+      val_rmse = rmse(f$val$result, val_pred)
+    )
+  })
+  info <- bind_rows(info)
+  tibble(
+    mtry = mtry,
+    min_node_size = min_node_size,
+    num_trees = num_trees,
+    train_rmse = mean(info$train_rmse),
+    cv_rmse = mean(info$val_rmse),
+    rmse_gap = mean(info$val_rmse) - mean(info$train_rmse)
+  )
+}
+
+rf_tuning <- bind_rows(
+  lapply(seq_len(nrow(rf_grid)), function(i) {
+    tune_rf(
+      mtry = rf_grid$mtry[i],
+      min_node_size = rf_grid$min_node_size[i],
+      num_trees = rf_grid$num_trees[i],
+      folds = prepared_folds
+    )
+  })
+) |> arrange(cv_rmse)
+
+```
+
+## Tuning Random Forest
+
+```{r}
+
+rf_tuning |>
+  mutate(
+    model = paste0(
+      "Trees: ", num_trees,
+      " | mtry: ", mtry,
+      " | Node: ", min_node_size
+    )
+  ) |>
+  pivot_longer(
+    cols = c(train_rmse, cv_rmse),
+    names_to = "Dataset",
+    values_to = "RMSE"
+  ) |>
+  ggplot(aes(x = reorder(model, RMSE), y = RMSE, fill = Dataset)) +
+  geom_col(position = "dodge") +
+  coord_flip() +
+  labs(
+    title = "Random Forest: Training vs. Validation RMSE",
+    x = "Model Parameters",
+    y = "RMSE",
+    fill = "Dataset"
+  ) +
+  theme_minimal()
+```
+
+# Results
+
+## Fitting Final Models
+- We fit the chosen models to our full training data set to compare their performance on the testing set. 
+
+- We compare to two baselines. These are the market betting line and the average score difference across the entire training set.
+
+- We consider several different measures: RMSE, MAE, and the percent of games for which the correct winner was chosen.
+
+```{r,results='hide'}
+#| echo: false
+dtr <- xgb.DMatrix(as.matrix(tr[, xs]), label = tr$result)
+dte <- xgb.DMatrix(as.matrix(te[, xs]), label = te$result)
+
+best_xgb <- tuning |> slice_min(cv_rmse, n = 1)
+best_xgb
+xg <- xgb.train(
+  params = list(objective = "reg:squarederror", eta = 0.05, max_depth = best_xgb$depth,
+                subsample = 0.8, colsample_bytree = 0.8),
+  data = dtr, nrounds = best_xgb$best_rounds, verbose = 0)
+
+train_imp <- tr |> select(all_of(xs))
+test_imp  <- te |> select(all_of(xs))
+
+final_imp <- missRanger(
+  train_imp,
+  pmm.k = 5,
+  num.trees = 100,
+  keep_forests = TRUE,
+  seed = 123,
+  verbose = 0
+)
+
+x_train <- final_imp$data
+
+x_test <- predict(
+  final_imp,
+  newdata = test_imp,
+  seed = 123,
+  verbose = 0
+)
+
+best_rf <- rf_tuning |> slice_min(cv_rmse, n = 1)
+
+final_rf_train <- data.frame(
+  result = tr$result,
+  x_train
+)
+
+final_rf_test <- data.frame(
+  result = te$result,
+  x_test
+)
+
+final_rf <- ranger(
+  formula = reformulate(xs, response = "result"),
+  data = final_rf_train,
+  num.trees = best_rf$num_trees,
+  mtry = best_rf$mtry,
+  min.node.size = best_rf$min_node_size,
+  seed = 123,
+  importance = "permutation"
+)
+
+rf_test_pred <- predict(final_rf, data = final_rf_test)$predictions
+
+avg_train_score <- rep(mean(tr$result), length(te$result))
+
+rf_test_rmse <- rmse(te$result, rf_test_pred)
+xgb_test_rmse <- rmse(te$result, predict(xg, dte))
+spread_rmse <- rmse(te$result, te$spread_line)
+avg_score_rmse <- rmse(te$result, avg_train_score)
+
+rf_test_mae <- mae(te$result, rf_test_pred)
+xgb_test_mae <- mae(te$result, predict(xg, dte))
+spread_mae <- mae(te$result, te$spread_line)
+avg_score_mae <- mae(te$result, avg_train_score)
+
+rf_test_acc <- win_accuracy(te$result, rf_test_pred)
+xgb_test_acc <- win_accuracy(te$result, predict(xg, dte))
+spread_acc <- win_accuracy(te$result, te$spread_line)
+avg_score_acc <- win_accuracy(te$result, avg_train_score)
+```
+
+
+## Testing Results
+
+```{r}
+test_results <- tibble(
+  Model = c("Random Forest", "XGBoost", "Point Spread", "Average Score"),
+  RMSE = c(
+    rf_test_rmse,
+    xgb_test_rmse,
+    spread_rmse,
+    avg_score_rmse
+  ),
+  MAE = c(
+    rf_test_mae,
+    xgb_test_mae,
+    spread_mae,
+    avg_score_mae
+  ),
+  RMSE_vs_spread = c(
+    rf_test_rmse / spread_rmse,
+    xgb_test_rmse / spread_rmse,
+    spread_rmse / spread_rmse,
+    avg_score_rmse / spread_rmse
+  ),
+  Win_Accuracy = c(
+    rf_test_acc,
+    xgb_test_acc,
+    spread_acc,
+    avg_score_acc
+  )
+)
+test_results
+```
+
+
+## Testing Results
+
+```{r}
+
+model_comparison <- tibble(
+  model = c("XGBoost", "Random Forest", "Betting Line", "Average Score"),
+  RMSE = c(
+    xgb_test_rmse,
+    rf_test_rmse,
+    spread_rmse,
+    avg_score_rmse
+  ),
+  MAE = c(
+    xgb_test_mae,
+    rf_test_mae,
+    spread_mae,
+    avg_score_mae
+  )
+)
+
+ggplot(model_comparison, aes(
+  x = reorder(model, RMSE),
+  y = RMSE,
+  fill = model
+)) +
+  geom_col(show.legend = FALSE) +
+  coord_flip() +
+  labs(
+    title = "RMSE by Model",
+    x = NULL,
+    y = "RMSE (Points)"
+  ) +
+  theme_minimal()
+```
+
+## Importance Plot
+
+```{r}
+p_imp <- tibble(feature = names(final_rf$variable.importance), importance = final_rf$variable.importance) |>
+  ggplot(aes(reorder(feature, importance), importance)) + geom_col(fill = "#2a78d6") +
+  coord_flip() + labs(x = NULL, y = "Increase in MSE when shuffled")
+
+p_imp
+
+```
+
+## Teams with most/least accuracy
+
+```{r}
+test_results <- te |>
+  mutate(
+    xgb_pred = predict(xg, dte),
+    rf_pred = rf_test_pred,
+
+    actual_home_win = result > 0,
+    actual_away_win = result < 0,
+
+    xgb_home_win = xgb_pred > 0,
+    rf_home_win = rf_pred > 0,
+    spread_home_win = spread_line > 0
+  )
+
+team_accuracy <- bind_rows(
+  test_results |>
+    transmute(
+      team = home_team,
+      opponent = away_team,
+      xgb_correct = (xgb_pred > 0) == (result > 0),
+      rf_correct = (rf_pred > 0) == (result > 0),
+      spread_correct = (spread_line > 0) == (result > 0)
+    ),
+  
+  test_results |>
+    transmute(
+      team = away_team,
+      opponent = home_team,
+      xgb_correct = (xgb_pred < 0) == (result < 0),
+      rf_correct = (rf_pred < 0) == (result < 0),
+      spread_correct = (spread_line < 0) == (result < 0)
+    )
+)
+
+team_accuracy_summary <- team_accuracy |>
+  group_by(team) |>
+  summarise(
+    games = n(),
+    xgb_accuracy = mean(xgb_correct),
+    rf_accuracy = mean(rf_correct),
+    spread_accuracy = mean(spread_correct),
+    .groups = "drop"
+  ) |>
+  arrange(desc(xgb_accuracy))
+
+team_accuracy_summary |>
+  slice_max(xgb_accuracy, n = 5)
+
+team_accuracy_summary |>
+  slice_min(xgb_accuracy, n = 5)
+```
+
+## Teams with most/least accuracy: Plots
+```{r}
+team_accuracy_summary |>
+  filter(games >= 5) |>
+  ggplot(aes(
+    x = reorder(team, xgb_accuracy),
+    y = xgb_accuracy
+  )) +
+  geom_col(fill = "#2a78d6") +
+  geom_point(
+    aes(y = spread_accuracy),
+    color = "red",
+    size = 2
+  ) +
+  coord_flip() +
+  scale_y_continuous(
+    labels = scales::percent,
+    limits = c(0, 1)
+  ) +
+  labs(
+    title = "XGBoost Win Accuracy by Team",
+    subtitle = "Blue bars = XGBoost; red dots = betting line",
+    x = "Team",
+    y = "Win Accuracy"
+  ) +
+  theme_minimal()
+```
+
+## Betting vs. XGBoost Spread
+```{r}
+comparison_data <- bind_rows(
+  te |> 
+    mutate(predicted = predict(xg, dte),
+           model = "XGBoost"),
+  te |> 
+    mutate(predicted = spread_line,
+           model = "Betting Line")
+) 
+
+ggplot(comparison_data, aes(x = result, y = predicted)) +
+  geom_point(alpha = 0.5, color = "#2a78d6") +
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    color = "red",
+    linetype = "dashed"
+  ) +
+  facet_wrap(~model) +
+  labs(
+    title = "Actual vs. Predicted Point Differential",
+    x = "Actual Point Differential",
+    y = "Predicted Point Differential"
+  ) +
+  theme_minimal()
+
+```
+
+# Bills Predictions
+- We refit the XGBoost model on the full data set, and then we will predict the scores to the remaining Bills games. Scores are in relation to the Bills, not home or away specifically. 
+
+```{r}
+full_data <- bind_rows(tr, te)
+
+dfinal <- xgb.DMatrix(as.matrix(full_data[, xs]), label = full_data$result)
+
+xg_final <- xgb.train(
+  params = list(objective = "reg:squarederror", eta = 0.05, max_depth = best_xgb$depth,
+                subsample = 0.8, colsample_bytree = 0.8),
+  data = dfinal, nrounds = best_xgb$best_rounds, verbose = 0)
+
+
+future_games <- games[games$gameday >= '2026-12-04' & (games$home_team == "BUF" | games$away_team =="BUF"),]
+
+future_matrix <- as.matrix(future_games[, xs])
+d_future <- xgb.DMatrix(data = future_matrix)
+
+xgb_pred <- predict(xg_final, d_future)
+
+future_games$xgb_prediction <- xgb_pred
+
+future_games$buf_pred <- ifelse(
+  future_games$home_team == "BUF",
+  future_games$xgb_prediction,
+  -future_games$xgb_prediction
+)
+
+future_games |>
+  select(week, home_team, away_team, buf_pred)
+```
+
+# Conclusions
+
+## Modeling Final Thoughts
+
+- The house always wins. Neither XGBoost or Random Forest is able to outperform the spread. More traditional time series models are not well suited for this kind of data, as the score results largely do not follow any sort of pattern and interactions of covariates are extremely important.
+
+- Feature selection/engineering seems to be much more important than in-depth tuning of the models. 
+
+- Additional metrics about the starting QB, injuries, and other day-to-day happenings in the NFL are available to the people making the betting line. Both XGBoost and Random Forest did reasonably well given the information we have available to us. We do not have this information when making predictions, giving us a disadvantage. Obtaining more advanced metrics about QB (and other position play) performance and running team statistics throughout the season might help improve the models.
+
+## Results Final Thoughts
+
+- Including the "net" covariates seemed to help the models significantly. They were not able to learn this relationship on their own. EPA info was also helpful. Weather events likely drive total magnitudes of scores as opposed to the end result.
+
+- Random forest and XGBoost had ~65% accuracy in predicting the winner, about a 12% improvement over the naive average home score. The point spread had about a 3% better accuracy than either of these.
+
+- MAE shows about a 9-10 point difference from the actual score, on average, which is only slightly less than that of the point spread.
+
+- XGBoost predictions show the Bills with a strong finish to the season.

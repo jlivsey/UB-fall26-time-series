@@ -1,0 +1,1133 @@
+---
+title: "2026 Time Series"
+author: "13 - Spectral Analysis and Filtering"
+format:
+  revealjs:
+    slide-number: true
+    smaller: false
+    scrollable: true
+    toc: true
+    toc-depth: 1
+execute:
+  echo: true
+  warning: false
+  message: false
+editor: source
+editor_options:
+  chunk_output_type: console
+---
+
+```{r, echo=FALSE}
+library(astsa)
+library(tuneR)
+library(adeptdata)
+set.seed(2026)
+fs <- 44100   # audio samples per second
+par_small <- function(...) par(mar = c(4, 4, 2, 1), mgp = c(2.2, .7, 0), ...)
+```
+
+# Filters we have already used
+
+## Two ways to look at a time series
+
+- **Time domain:** regress the present on the past (AR, ARIMA, state space).
+- **Frequency domain:** regress the series on sines and cosines, and ask which cycles carry the variance.
+- Both describe the same dependence. Some problems are easier in one view, some in the other.
+- The **linear filter** connects the two views.
+
+## Linear filters
+
+A linear filter turns an input series $x_t$ into an output series $y_t$ with fixed weights $a_j$:
+
+$$
+y_t = \sum_{j=-\infty}^{\infty} a_j\, x_{t-j}, \qquad \sum_j |a_j| < \infty .
+$$
+
+- Also called a moving average filter, or a convolution.
+- The weights $\{a_j\}$ are the **impulse response**.
+- Two-sided filters use past and future values; one-sided filters ($a_j = 0$ for $j < 0$) use only the past.
+
+## Filters we have already seen {.smaller}
+
+| Method | Input $x_t$ | Weights $a_j$ |
+|---|---|---|
+| 2x12 moving average (trend) | data | $\tfrac{1}{24}, \tfrac{1}{12}, \dots, \tfrac{1}{12}, \tfrac{1}{24}$ |
+| Kernel, Henderson smoothers | data | kernel weights |
+| First difference | data | $a_0 = 1,\ a_1 = -1$ |
+| Seasonal difference (lag 12) | data | $a_0 = 1,\ a_{12} = -1$ |
+| Exponential smoothing | data | $\alpha(1-\alpha)^j,\ j \ge 0$ |
+| MA($q$) model | white noise | $1, \theta_1, \dots, \theta_q$ |
+| Causal ARMA model | white noise | $\psi_0, \psi_1, \psi_2, \dots$ |
+
+## Models are filters of white noise
+
+A causal ARMA model is a one-sided filter applied to white noise:
+
+$$
+x_t = \sum_{j=0}^{\infty} \psi_j\, w_{t-j}, \qquad \psi(z) = \frac{\theta(z)}{\phi(z)} .
+$$
+
+- MA($q$): a filter with $q+1$ weights.
+- AR(1): $\psi_j = \phi^j$, an infinite filter with geometric weights.
+- Exponential smoothing uses the same geometric weights, applied to the data instead of the noise.
+
+## Same input, different filters
+
+```{r}
+#| echo: false
+#| fig-height: 4.2
+#| fig-width: 10
+w <- rnorm(240)
+w_ma <- stats::filter(w, c(.5, rep(1, 11), .5) / 12, sides = 2)
+w_ar <- stats::filter(w, c(1, -.9), method = "recursive")
+par(mfrow = c(3, 1), mar = c(2, 4, 1.6, 1), mgp = c(2.2, .7, 0))
+plot(w, type = "l", col = 4, main = "White noise", ylab = "", xlab = "")
+plot(w_ma, type = "l", col = 4, main = "Centered 2x12 moving average of the noise", ylab = "", xlab = "")
+plot(w_ar, type = "l", col = 4, main = "AR(2) filter of the noise, phi = (1, -0.9)", ylab = "", xlab = "")
+```
+
+Which cycles does each filter keep? The spectral density answers this.
+
+# Cycles and frequency
+
+## A periodic series
+
+$$
+x_t = A\cos(2\pi\omega t + \phi)
+$$
+
+- $\omega$: frequency, in cycles per time point. The period is $1/\omega$ points.
+- $A$: amplitude (height). $\phi$: phase (where the cycle starts).
+- Monthly data with a yearly cycle: $\omega = 1/12 \approx .083$ cycles per month, period 12 months.
+
+## Rewrite as a regression
+
+Using $\cos(\alpha + \beta) = \cos\alpha\cos\beta - \sin\alpha\sin\beta$:
+
+$$
+x_t = U_1\cos(2\pi\omega t) + U_2\sin(2\pi\omega t), \qquad U_1 = A\cos\phi,\ \ U_2 = -A\sin\phi .
+$$
+
+- For a known $\omega$ this is linear in $U_1, U_2$: an ordinary regression on one cosine and one sine.
+- The amplitude comes back from the coefficients: $A^2 = U_1^2 + U_2^2$.
+- These are the Fourier terms from the regression deck.
+
+## The fastest cycle we can see
+
+- A cycle needs at least two observations, so the highest frequency we can see is $\omega = .5$, the **folding frequency**.
+- A faster cycle shows up as a slower one, called an **alias**.
+- Audio CDs record 44,100 samples per second, so the folding frequency is 22,050 cycles per second (Hz). That is above the roughly 20,000 Hz limit of human hearing.
+
+## Aliasing
+
+```{r}
+#| echo: false
+#| fig-height: 4
+#| fig-width: 10
+tt_fine <- seq(0, 20, by = .01)
+par_small()
+plot(tt_fine, cos(2 * pi * .9 * tt_fine), type = "l", col = "gray60",
+     xlab = "time", ylab = "", main = "")
+lines(tt_fine, cos(2 * pi * .1 * tt_fine), col = 4, lwd = 2)
+points(0:20, cos(2 * pi * .9 * (0:20)), pch = 19, col = 2)
+```
+
+Gray: $\omega = .9$. Red: its values at whole-number times, which lie on the blue curve with $\omega = .1$.
+
+## Mixtures of cycles
+
+$$
+x_t = \sum_{k=1}^{q} \big[U_{k1}\cos(2\pi\omega_k t) + U_{k2}\sin(2\pi\omega_k t)\big]
+$$
+
+With $U_{k1}, U_{k2}$ independent, mean zero, variance $\sigma_k^2$:
+
+- $\gamma(h) = \sum_k \sigma_k^2 \cos(2\pi\omega_k h)$.
+- $\gamma(0) = \sum_k \sigma_k^2$: the variance splits into one piece per frequency.
+- Spectral analysis sorts out which frequencies are present and how much variance each one carries.
+
+## Example: three cycles
+
+```{r}
+tt <- 1:100
+x1 <- 2 * cos(2 * pi * tt * 6 / 100)  + 3 * sin(2 * pi * tt * 6 / 100)
+x2 <- 4 * cos(2 * pi * tt * 10 / 100) + 5 * sin(2 * pi * tt * 10 / 100)
+x3 <- 6 * cos(2 * pi * tt * 40 / 100) + 7 * sin(2 * pi * tt * 40 / 100)
+x  <- x1 + x2 + x3
+```
+
+- Frequencies $6/100$, $10/100$ and $40/100$.
+- Squared amplitudes: $2^2 + 3^2 = 13$, $4^2 + 5^2 = 41$, $6^2 + 7^2 = 85$.
+
+## The three cycles and their sum
+
+```{r}
+#| echo: false
+#| fig-height: 4.2
+#| fig-width: 10
+par(mfrow = c(2, 2), mar = c(2, 3, 1.8, 1), mgp = c(2, .7, 0))
+plot(tt, x1, type = "l", ylim = c(-10, 10), col = 4, xlab = "", ylab = "", main = "omega = 6/100, A^2 = 13")
+plot(tt, x2, type = "l", ylim = c(-10, 10), col = 4, xlab = "", ylab = "", main = "omega = 10/100, A^2 = 41")
+plot(tt, x3, type = "l", ylim = c(-10, 10), col = 4, xlab = "", ylab = "", main = "omega = 40/100, A^2 = 85")
+plot(tt, x, type = "l", ylim = c(-16, 16), col = 4, xlab = "", ylab = "", main = "sum")
+```
+
+## Recovering the pieces from the sum
+
+Regress $x_t$ on a cosine and a sine at each **Fourier frequency** $\omega_j = j/n$. The squared amplitude from that regression is the **scaled periodogram**:
+
+$$
+\hat a_j = \tfrac{2}{n}\textstyle\sum_{t=1}^n x_t\cos(2\pi t j/n), \qquad \hat b_j = \tfrac{2}{n}\textstyle\sum_{t=1}^n x_t\sin(2\pi t j/n)
+$$
+
+$$
+P(j/n) = \hat a_j^2 + \hat b_j^2
+$$
+
+- It measures how strongly the data line up with a sinusoid making $j$ cycles in $n$ points.
+
+## Doing the regressions
+
+```{r}
+n <- length(x)
+P_reg <- sapply(1:49, function(j) {
+  fit <- lm(x ~ cos(2 * pi * tt * j / n) + sin(2 * pi * tt * j / n))
+  sum(coef(fit)[-1]^2)                 # a_j^2 + b_j^2
+})
+round(P_reg[c(6, 10, 40)], 2)
+```
+
+The regression at frequency $j/100$ returns the squared amplitude of the cycle at that frequency.
+
+## The FFT runs every regression at once
+
+```{r}
+P_fft <- abs(2 * fft(x) / n)^2         # scaled periodogram
+round(P_fft[c(6, 10, 40) + 1], 2)      # entry j + 1 is frequency j/n
+all.equal(P_reg, P_fft[2:50])
+```
+
+- Sines and cosines at different Fourier frequencies are orthogonal, so the separate regressions match one big regression.
+- The fast Fourier transform (FFT) gets all of them without calling `lm()`.
+
+## The periodogram of the sum
+
+```{r}
+#| echo: false
+#| fig-height: 4
+#| fig-width: 10
+par_small()
+plot((0:99) / 100, P_fft, type = "o", pch = 19, cex = .6, col = 4,
+     xlab = "frequency", ylab = "scaled periodogram")
+abline(v = .5, lty = 2)
+```
+
+Spikes of height 13, 41 and 85. The right half mirrors the left, $P(j/n) = P(1 - j/n)$, so we plot only up to $.5$.
+
+## The periodogram is a prism
+
+- If $x_t$ is a color mixed from primary colors $x_{t1}, x_{t2}, x_{t3}$, the periodogram is the prism that separates them. Hence *spectral* analysis.
+- For any sample with $n$ odd, exactly:
+
+$$
+x_t = a_0 + \sum_{j=1}^{(n-1)/2}\big[a_j\cos(2\pi t j/n) + b_j\sin(2\pi t j/n)\big], \qquad P(j/n) = a_j^2 + b_j^2 .
+$$
+
+- Real data use every frequency. The periodogram shows which $a_j, b_j$ are large.
+
+# Hearing frequencies
+
+## A pure tone
+
+<audio controls src="audio/440Hz.wav"></audio>
+
+```{r}
+a440  <- readWave("audio/440Hz.wav")@left[1:fs] / 32767  # 1 second
+P_440 <- abs(2 * fft(a440) / fs)^2
+which.max(P_440[1:(fs / 2)]) - 1     # n = fs, so j/n is j Hz
+```
+
+```{r}
+#| echo: false
+p440_max <- round(max(P_440[1:(fs / 2)]), 2)
+```
+
+With audio, frequency in Hz is $\omega$ times the number of samples per second.
+
+- With one second of data, the index $j$ is the frequency in Hz, and $j = 440$ means 440 Hz.
+- **Why the peak is exactly at 440.** Because the clip is one second long, 440 Hz is exactly a Fourier frequency: the tone completes exactly 440 cycles in the window.
+- All of its power lands in that one spot, and the peak height is `r p440_max`, the squared amplitude of a sine with amplitude 1 ($1^2 = 1$).
+- With a window that isn't a whole number of cycles, the power would spread over a few neighboring frequencies and the peak would be slightly lower.
+
+## A synthetic chord
+
+$$
+y(t) = \sin(2\pi\,220t) + .1\sin(2\pi\,330t)\,1.3^{-t} + .8\sin(2\pi\,660t)\,1.1^{-t} + .4\sin(2\pi\,880t)\,2^{-t}
+$$
+
+- Four tones, $t$ in seconds. Three of them fade over time.
+- Five seconds at 44,100 samples per second, $n = 220{,}500$.
+- Audio clips in this section come from Emily Fagerstrom's midterm presentation.
+
+<audio controls src="audio/synth1.wav"></audio>
+
+## Periodogram of the chord
+
+```{r}
+chord <- readWave("audio/synth1.wav")@left[1:(5 * fs)] / 15000
+n_ch  <- length(chord)
+P_ch  <- abs(2 * fft(chord) / n_ch)^2
+hz_ch <- (0:(n_ch - 1)) / n_ch * fs     # frequency in Hz
+keep  <- hz_ch > 100 & hz_ch < 1000
+```
+
+```{r}
+#| echo: false
+P_at <- function(f) formatC(P_ch[which.min(abs(hz_ch - f))], format = "f", digits = 3)
+```
+
+| Tone (Hz) | 220 | 330 | 660 | 880 |
+|---|---|---|---|---|
+| $P$ at that frequency | `r P_at(220)` | `r P_at(330)` | `r P_at(660)` | `r P_at(880)` |
+
+## Periodogram of the chord
+
+```{r}
+#| echo: false
+#| fig-height: 4
+#| fig-width: 10
+par_small()
+plot(hz_ch[keep], pmax(P_ch[keep], 1e-6), type = "l", col = 4, log = "y",
+     xlab = "frequency (Hz)", ylab = "scaled periodogram (log scale)")
+abline(v = c(220, 330, 660, 880), lty = 3, col = 2)
+```
+
+The steady 220 Hz tone has $P \approx 1 = 1^2$. Fading tones carry less power averaged over five seconds.
+
+# The spectral density
+
+## Every stationary series is a mix of cycles
+
+- **Spectral representation:** any stationary series is, approximately, a random sum of sines and cosines at many frequencies.
+- The mixture above uses three frequencies. A general stationary series spreads its variance over all frequencies.
+- We want a population quantity that says how much variance sits near each frequency.
+
+## The spectral distribution
+
+Let $x_t = U_1\cos(2\pi\omega_0 t) + U_2\sin(2\pi\omega_0 t)$ with $\text{var}(U_1) = \text{var}(U_2) = \sigma^2$. Then
+
+$$
+\begin{aligned}
+\gamma(h) &= \sigma^2\cos(2\pi\omega_0 h) = \tfrac{\sigma^2}{2}e^{-2\pi i\omega_0 h} + \tfrac{\sigma^2}{2}e^{2\pi i\omega_0 h} \\
+&= \textstyle\int_{-1/2}^{1/2} e^{2\pi i\omega h}\,dF(\omega) .
+\end{aligned}
+$$
+
+- $F(\omega)$ jumps by $\sigma^2/2$ at $-\omega_0$ and again at $\omega_0$.
+- $F$ is like a CDF, but of **variance** instead of probability, with total $\gamma(0) = \sigma^2$. It is the **spectral distribution function**.
+
+## The spectral density
+
+If $\sum_h |\gamma(h)| < \infty$, then $dF(\omega) = f(\omega)\,d\omega$ and
+
+$$
+f(\omega) = \sum_{h=-\infty}^{\infty}\gamma(h)\,e^{-2\pi i\omega h}, \qquad \gamma(h) = \int_{-1/2}^{1/2} e^{2\pi i\omega h} f(\omega)\,d\omega .
+$$
+
+- $\gamma(h)$ and $f(\omega)$ are a Fourier transform pair. They hold the same information, one by lag and one by cycle.
+- Stationary ARMA models satisfy the summability condition.
+
+## Properties
+
+- $f(\omega) \ge 0$ and $f(\omega) = f(-\omega)$, with period 1. We plot only $0 \le \omega \le 1/2$.
+- Setting $h = 0$: $\gamma(0) = \text{var}(x_t) = \int_{-1/2}^{1/2} f(\omega)\,d\omega$.
+- The spectral density is an **analysis of variance by frequency**. The area under $f$ over a band is the variance from cycles in that band.
+
+## White noise
+
+$\gamma(0) = \sigma_w^2$ and $\gamma(h) = 0$ for $h \ne 0$, so
+
+$$
+f_w(\omega) = \sigma_w^2, \qquad -1/2 \le \omega \le 1/2 .
+$$
+
+- Equal power at every frequency.
+- The name comes from white light, which contains every color at the same intensity.
+
+## Spectral density of an ARMA model
+
+If $\phi(B)x_t = \theta(B)w_t$, then
+
+$$
+f_x(\omega) = \sigma_w^2\,\frac{|\theta(e^{-2\pi i\omega})|^2}{|\phi(e^{-2\pi i\omega})|^2} .
+$$
+
+- Plug $z = e^{-2\pi i\omega}$ into the MA and AR polynomials.
+- Peaks appear where $|\phi(e^{-2\pi i\omega})|$ is small, near a root of the AR polynomial.
+- This formula falls out of the filtering result at the end of the deck.
+
+## MA(1): $x_t = w_t + .5w_{t-1}$
+
+The autocovariances are $\gamma(0) = 1.25\sigma_w^2$, $\gamma(\pm 1) = .5\sigma_w^2$, and zero otherwise:
+
+$$
+f(\omega) = \sigma_w^2\big[1.25 + .5(e^{-2\pi i\omega} + e^{2\pi i\omega})\big] = \sigma_w^2\big[1.25 + \cos(2\pi\omega)\big] .
+$$
+
+- Same answer from the ARMA formula: $|1 + .5e^{-2\pi i\omega}|^2 = 1.25 + \cos(2\pi\omega)$.
+- More power at low frequencies, so the MA(1) path is smoother than white noise.
+
+## AR(2): $x_t = x_{t-1} - .9x_{t-2} + w_t$
+
+Here $\phi(z) = 1 - z + .9z^2$, so
+
+$$
+\begin{aligned}
+|\phi(e^{-2\pi i\omega})|^2 &= 2.81 - 3.8\cos(2\pi\omega) + 1.8\cos(4\pi\omega) \\
+f(\omega) &= \sigma_w^2 \big/ |\phi(e^{-2\pi i\omega})|^2
+\end{aligned}
+$$
+
+- A sharp peak near $\omega = .16$: a cycle about every 6 points.
+- Almost no power elsewhere. The AR filter piles the variance into a narrow band.
+
+## Computing the three spectra
+
+```{r}
+arma_spec <- function(omega, ar = 0, ma = 0, sigma2 = 1) {
+  z <- exp(-2i * pi * omega)
+  theta <- 1 + sapply(z, function(zz) sum(ma * zz^seq_along(ma)))
+  phi   <- 1 - sapply(z, function(zz) sum(ar * zz^seq_along(ar)))
+  sigma2 * Mod(theta)^2 / Mod(phi)^2
+}
+omega <- seq(0, .5, length.out = 500)
+f_wn  <- arma_spec(omega)
+f_ma1 <- arma_spec(omega, ma = .5)
+f_ar2 <- arma_spec(omega, ar = c(1, -.9))
+```
+
+## Theoretical spectra
+
+```{r}
+#| echo: false
+#| fig-height: 3.8
+#| fig-width: 11
+par(mfrow = c(1, 3), mar = c(4, 4, 2, 1), mgp = c(2.2, .7, 0))
+plot(omega, f_wn, type = "l", col = 4, lwd = 2, ylim = c(0, 1.5),
+     xlab = "frequency", ylab = "spectrum", main = "White noise")
+plot(omega, f_ma1, type = "l", col = 4, lwd = 2, ylim = c(0, 2.5),
+     xlab = "frequency", ylab = "spectrum", main = "MA(1), theta = .5")
+plot(omega, f_ar2, type = "l", col = 4, lwd = 2,
+     xlab = "frequency", ylab = "spectrum", main = "AR(2), phi = (1, -.9)")
+```
+
+Peak of the AR(2) spectrum: $\omega =$ `r round(omega[which.max(f_ar2)], 3)`.
+
+# The periodogram
+
+## The discrete Fourier transform
+
+$$
+d(\omega_j) = n^{-1/2}\sum_{t=1}^n x_t\,e^{-2\pi i\omega_j t}, \qquad \omega_j = j/n,\ \ j = 0, 1, \dots, n-1
+$$
+
+- One-to-one: the inverse DFT gives back the data, $x_t = n^{-1/2}\sum_j d(\omega_j)e^{2\pi i\omega_j t}$.
+- R's `fft()` drops the $n^{-1/2}$ and shifts the phase. Neither matters for $|d(\omega_j)|^2$.
+- The **periodogram** is $I(\omega_j) = |d(\omega_j)|^2$.
+
+## The periodogram is the sample spectral density
+
+For $j \ne 0$,
+
+$$
+I(\omega_j) = \sum_{h=-(n-1)}^{n-1}\hat\gamma(h)\,e^{-2\pi i\omega_j h} .
+$$
+
+- Same form as $f(\omega) = \sum_h \gamma(h)e^{-2\pi i\omega h}$, with $\hat\gamma$ in place of $\gamma$.
+- The scaled periodogram from before is $P(\omega_j) = (4/n)\,I(\omega_j)$.
+
+## Spectral ANOVA
+
+For $n$ odd, the regression of $x_t$ on all the Fourier terms is exact and splits the sum of squares by frequency:
+
+$$
+\sum_{t=1}^n (x_t - \bar x)^2 = 2\sum_{j=1}^{(n-1)/2} I(\omega_j) .
+$$
+
+| Source | df | SS | MS |
+|---|---|---|---|
+| $\omega_j$ | 2 | $2I(\omega_j)$ | $I(\omega_j)$ |
+| Total | $n-1$ | $\sum(x_t - \bar x)^2$ | |
+
+## Spectral ANOVA in R
+
+```{r}
+x5 <- c(1, 2, 3, 2, 1); t5 <- 1:5
+omega1 <- cbind(cos(2 * pi * t5 / 5),     sin(2 * pi * t5 / 5))
+omega2 <- cbind(cos(2 * pi * t5 * 2 / 5), sin(2 * pi * t5 * 2 / 5))
+anova(lm(x5 ~ omega1 + omega2))[1:2, 1:3]
+abs(fft(x5))^2 / 5          # I(0), I(1/5), I(2/5), I(3/5), I(4/5)
+```
+
+The mean squares match $I(1/5)$ and $I(2/5)$.
+
+## From periodogram to spectral density
+
+- $E[I(\omega_j)] \to f(\omega)$ as $n \to \infty$: the periodogram estimates the spectral density.
+- $2I(\omega_j)/f(\omega_j) \approx \chi^2_2$, roughly independent across frequencies.
+- Only 2 degrees of freedom at each frequency, whatever $n$ is. The periodogram does not settle down as $n$ grows.
+- Remove the mean or trend first. A trend shows up as a huge value near $\omega = 0$.
+
+## Periodogram vs the true spectrum
+
+```{r}
+#| echo: false
+#| fig-height: 4
+#| fig-width: 11
+par(mfrow = c(1, 2), mar = c(4, 4, 2, 1), mgp = c(2.2, .7, 0))
+for (n_sim in c(128, 1024)) {
+  x_sim <- arima.sim(list(ar = c(1, -.9)), n = n_sim)
+  pg <- spec.pgram(x_sim, taper = 0, fast = FALSE, detrend = FALSE, plot = FALSE)
+  plot(pg$freq, pg$spec, type = "h", col = "gray50",
+       xlab = "frequency", ylab = "spectrum", main = paste("AR(2), n =", n_sim))
+  lines(omega, f_ar2, col = 2, lwd = 2)
+}
+```
+
+Gray: periodogram. Red: true spectral density. More data gives more frequencies, not less noise at each one.
+
+## SOI: periodogram
+
+```{r}
+soi_per <- spec.pgram(soi, taper = 0, log = "no", plot = FALSE)
+I_year  <- soi_per$spec[soi_per$freq == 1]               # 1 cycle per year
+ci_year <- 2 * I_year / qchisq(c(.975, .025), df = 2)    # 95% interval for f
+round(c(I_year, ci_year), 2)
+```
+
+- `soi` is monthly with `frequency = 12`, so the frequency axis is in cycles per year.
+- R pads the series from 453 to 480 points so the FFT is fast.
+
+## SOI: periodogram
+
+```{r}
+#| echo: false
+#| fig-height: 4
+#| fig-width: 10
+par_small()
+plot(soi_per$freq, soi_per$spec, type = "l", col = 4,
+     xlab = "frequency (cycles per year)", ylab = "periodogram")
+abline(v = c(1 / 4, 1), lty = 3, col = 2)
+```
+
+A sharp peak at 1 cycle per year and a broad band near 1/4 cycle per year (El Niño, about every 4 years).
+
+## One periodogram value is not enough
+
+- The yearly peak is $I = `r round(I_year, 2)`$, with 95% interval $[`r round(ci_year[1], 2)`, `r round(ci_year[2], 2)`]$ for $f$.
+- An interval that spans two orders of magnitude is not much use.
+- Two ways to fix this: average the periodogram over neighboring frequencies, or fit a parametric model and use its spectral density.
+- We take the second route.
+
+# Parametric spectral estimation
+
+## Use a fitted AR model
+
+1. Fit an AR($p$) to the data, choosing $p$ by AIC.
+2. Plug the estimates into the AR spectral density:
+
+$$
+\hat f_x(\omega) = \frac{\hat\sigma_w^2}{|\hat\phi(e^{-2\pi i\omega})|^2}, \qquad \hat\phi(z) = 1 - \hat\phi_1 z - \cdots - \hat\phi_p z^p .
+$$
+
+- Smooth by construction, and good at separating narrow peaks that sit close together.
+
+## Why an AR model?
+
+- **AR approximation:** any spectral density of a stationary process can be approximated as closely as we like by the spectral density of a causal AR($p$).
+- The result does not say how large $p$ has to be. Sometimes it is very large.
+- The same holds for MA and ARMA models. AR is the usual choice because it is fast to fit.
+
+## In R: `spec.ar()`
+
+```{r}
+soi_ar <- spec.ar(soi, log = "no", plot = FALSE, n.freq = 1000)
+soi_ar$method
+```
+
+- `spec.ar()` calls `ar()`, which fits orders $0, 1, 2, \dots$ and keeps the AIC minimizer.
+- Use `order =` to fix $p$, and `method = "burg"` for long series.
+
+```{r}
+#| echo: false
+sp <- as.vector(soi_ar$spec)
+pk <- which(diff(sign(diff(sp))) == -2) + 1
+pk <- pk[order(-sp[pk])][1:2]
+soi_pk_months <- round(12 / soi_ar$freq[pk])
+```
+
+## SOI: AR spectrum
+
+```{r}
+#| echo: false
+#| fig-height: 4
+#| fig-width: 10
+par_small()
+plot(soi_ar$freq, soi_ar$spec, type = "l", col = 4, lwd = 2,
+     xlab = "frequency (cycles per year)", ylab = "spectrum")
+abline(v = 12 / soi_pk_months, lty = 3, col = 2)
+```
+
+Peaks at a `r soi_pk_months[1]`-month cycle and a `r soi_pk_months[2]`-month cycle, plus smaller bumps at multiples of the yearly frequency.
+
+## AR estimate vs periodogram
+
+```{r}
+#| echo: false
+#| fig-height: 4
+#| fig-width: 10
+x_sim <- arima.sim(list(ar = c(1, -.9)), n = 256)
+pg  <- spec.pgram(x_sim, taper = 0, fast = FALSE, detrend = FALSE, plot = FALSE)
+sar <- spec.ar(x_sim, plot = FALSE)
+par_small()
+plot(pg$freq, pg$spec, type = "h", col = "gray60", xlab = "frequency", ylab = "spectrum",
+     ylim = c(0, max(pg$spec, f_ar2)))
+lines(omega, f_ar2, col = 2, lwd = 2)
+lines(sar$freq, sar$spec, col = 4, lwd = 2, lty = 2)
+legend("topright", c("periodogram", "true", sar$method), col = c("gray60", 2, 4),
+       lty = c(1, 1, 2), lwd = c(1, 2, 2), bty = "n")
+```
+
+Simulated AR(2), $n = 256$. The AR estimate is smooth and close to the true shape; the periodogram scatters around it.
+
+# What frequencies are in a guitar note?
+
+## The intro to a song
+
+- The opening of the Goo Goo Dolls song "Slide", left channel, 44,100 samples per second.
+- We zoom in on the first note, from 0.7 to 0.9 seconds: $n = 8821$ samples.
+
+Intro (9 seconds):
+
+<audio controls src="audio/intro_clip.wav"></audio>
+
+First note:
+
+<audio controls src="audio/first_note.wav"></audio>
+
+## Periodogram of the note
+
+```{r}
+note   <- readWave("audio/first_note.wav")@left / 32767
+n_note <- length(note)
+I_note <- Mod(fft(note - mean(note)))^2 / n_note
+hz_note <- (0:(n_note - 1)) / n_note * fs
+band   <- hz_note > 50 & hz_note < 1500
+```
+
+```{r}
+#| echo: false
+top_hz <- hz_note[band][order(-I_note[band])]
+note_peak <- round(top_hz[1])
+note_second <- round(top_hz[top_hz > 1.5 * top_hz[1]][1])
+```
+
+- Frequencies are spaced $44100 / 8821 = 5$ Hz apart.
+- The largest value is at `r note_peak` Hz; the next peak is at `r note_second` Hz.
+
+## Periodogram of the note
+
+```{r}
+#| echo: false
+#| fig-height: 4
+#| fig-width: 10
+par_small()
+plot(hz_note[band], I_note[band], type = "l", col = 4,
+     xlab = "frequency (Hz)", ylab = "periodogram")
+abline(v = 174.61 * 1:8, lty = 3, col = 2)
+```
+
+Red lines: 174.6 Hz and its multiples. A note is a **fundamental** frequency plus **harmonics** at whole-number multiples.
+
+## Notes are frequencies
+
+A note $k$ semitones above A4 (440 Hz) has frequency
+
+$$
+440 \cdot 2^{k/12} \text{ Hz.}
+$$
+
+```{r}
+#| echo: false
+note_acf <- acf(note, lag.max = 300, plot = FALSE)$acf[-1]
+acf_lag <- (150:300)[which.max(note_acf[150:300])]
+```
+
+- Doubling the frequency gives the same note one octave higher.
+- F3 is 16 semitones below A4: $440 \cdot 2^{-16/12} = 174.6$ Hz. This note is an F.
+- In the time domain, the ACF of the note peaks at lag `r acf_lag`: one cycle every `r acf_lag` samples, or $44100 / `r acf_lag` = `r round(fs / acf_lag, 1)`$ Hz.
+
+## AR spectrum of the note: filter first
+
+- At 44,100 samples per second the harmonics sit below $\omega = .02$, a small corner of $[0, .5]$. An AR fit spends its parameters on the rest.
+- Keep every 8th sample instead. The new rate is 5512.5 per second and the folding frequency is 2756 Hz.
+- Anything above 2756 Hz would alias, so first smooth with an 8-point moving average, a low-pass filter.
+
+## AR spectrum of the note: code
+
+```{r}
+k <- 8
+note_ma <- stats::filter(note, rep(1 / k, k), sides = 1)  # low-pass
+note_8  <- na.omit(note_ma)[seq(1, n_note - k, by = k)]   # every 8th
+note_ar <- spec.ar(note_8, n.freq = 2000, plot = FALSE)
+note_ar$method
+```
+
+```{r}
+#| echo: false
+sp_n <- as.vector(note_ar$spec)
+hz_ar <- note_ar$freq * fs / k
+pk_n <- which(diff(sign(diff(sp_n))) == -2) + 1
+pk_n <- sort(pk_n[order(-sp_n[pk_n])][1:4])
+note_ar_peaks <- round(hz_ar[pk_n])
+```
+
+The frequency axis returned by `spec.ar()` is in cycles per sample, so multiply by $44100/8$ to get Hz.
+
+## AR spectrum of the note
+
+```{r}
+#| echo: false
+#| fig-height: 4
+#| fig-width: 10
+par_small()
+ok <- hz_ar < 1500
+plot(hz_ar[ok], sp_n[ok], type = "l", col = 4, lwd = 2, log = "y",
+     xlab = "frequency (Hz)", ylab = "AR spectrum (log scale)")
+abline(v = 174.61 * 1:8, lty = 3, col = 2)
+```
+
+The four largest peaks are at `r paste(note_ar_peaks, collapse = ", ")` Hz: F3 and its first harmonics.
+
+## Following the notes through the intro
+
+Slide a 0.2-second window along the intro and compute the periodogram in each window.
+
+```{r}
+#| output: false
+intro <- readWave("audio/intro_clip.wav")@left / 32767
+L <- 0.2 * fs; N <- 2^15                 # window, padded length
+starts  <- seq(1, length(intro) - L, by = 0.05 * fs)
+hz_grid <- (0:(N - 1)) / N * fs
+in_band <- hz_grid > 70 & hz_grid < 700
+spec_win <- sapply(starts, function(s) {
+  z <- intro[s:(s + L - 1)]
+  z <- c(z - mean(z), rep(0, N - L))     # pad for a finer grid
+  Mod(fft(z))[in_band]^2 / L
+})
+win_time <- (starts - 1) / fs
+peak_hz  <- hz_grid[in_band][apply(spec_win, 2, which.max)]
+```
+
+## Periodogram over time
+
+```{r}
+#| echo: false
+#| fig-height: 4.2
+#| fig-width: 10
+loud <- colSums(spec_win) > 0.1 * median(colSums(spec_win))
+par(mar = c(4, 4, 1, 4), mgp = c(2.2, .7, 0))
+z_img <- log(spec_win + 1e-8)
+z_img <- pmax(z_img, quantile(z_img, .7))
+image(win_time, hz_grid[in_band], t(z_img),
+      col = hcl.colors(60, "YlOrRd", rev = TRUE),
+      xlab = "time (seconds)", ylab = "frequency (Hz)")
+points(win_time[loud], peak_hz[loud], pch = 19, cex = .5, col = 4)
+note_hz <- c(Ab2 = 103.8, Db3 = 138.6, Eb3 = 155.6, F3 = 174.6, Ab3 = 207.7, Bb3 = 233.1, Eb4 = 311.1, F4 = 349.2, Eb5 = 622.3)
+axis(4, at = note_hz, labels = names(note_hz), las = 1, cex.axis = .7)
+```
+
+Darker means more power. Blue dots mark the largest periodogram value in each window.
+
+## Notes found
+
+```{r}
+#| echo: false
+note_names <- c("A", "Bb", "B", "C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab")
+hz_to_note <- function(f) {
+  s <- round(12 * log2(f / 440))
+  paste0(note_names[s %% 12 + 1], 4 + (s + 9) %/% 12)
+}
+runs <- rle(hz_to_note(peak_hz[loud]))
+seq_notes <- rle(runs$values[runs$lengths >= 3])$values
+```
+
+```{r}
+#| echo: false
+cat(strwrap(paste(seq_notes, collapse = "  "), width = 60), sep = "\n")
+```
+
+- Each dot is turned into the nearest note with $440 \cdot 2^{k/12}$; notes that last at least 0.15 seconds are listed in order.
+- The largest peak is usually the fundamental. A loud harmonic can make a note come out an octave too high; the short Eb4 and Eb5 readings may be cases of this.
+
+# Linear filters and the spectrum
+
+## Frequency response
+
+For the filter $y_t = \sum_j a_j x_{t-j}$, the **frequency response function** is
+
+$$
+A(\omega) = \sum_{j} a_j\, e^{-2\pi i\omega j} .
+$$
+
+- A cosine at frequency $\omega$ goes in; a cosine at the same frequency comes out, scaled by $|A(\omega)|$ and shifted in time.
+- Example: the 3-point average $a_{-1} = a_0 = a_1 = 1/3$ has $A(\omega) = \tfrac{1}{3}\big[1 + 2\cos(2\pi\omega)\big]$.
+
+## Filtering multiplies the spectrum by $|A|^2$
+
+$$
+f_y(\omega) = |A(\omega)|^2 f_x(\omega)
+$$
+
+- A frequency-by-frequency version of $\text{var}(aX) = a^2\,\text{var}(X)$.
+- Where $|A(\omega)|^2$ is near 0, the filter removes that cycle. Where it is large, the filter boosts it.
+
+## Where it comes from
+
+$$
+\begin{aligned}
+\gamma_y(h) &= \text{cov}\big(\textstyle\sum_r a_r x_{t+h-r},\ \sum_s a_s x_{t-s}\big) \\
+&= \textstyle\sum_r\sum_s a_r a_s\,\gamma_x(h - r + s) \\
+&= \textstyle\sum_r\sum_s a_r a_s \int e^{2\pi i\omega(h - r + s)} f_x(\omega)\,d\omega \\
+&= \textstyle\int e^{2\pi i\omega h}\,\big(\sum_r a_r e^{-2\pi i\omega r}\big)\big(\sum_s a_s e^{2\pi i\omega s}\big) f_x(\omega)\,d\omega \\
+&= \textstyle\int e^{2\pi i\omega h}\,|A(\omega)|^2 f_x(\omega)\,d\omega .
+\end{aligned}
+$$
+
+All integrals run over $[-1/2, 1/2]$. The Fourier transform is unique, so $f_y(\omega) = |A(\omega)|^2 f_x(\omega)$.
+
+## The ARMA spectrum is a special case
+
+- An ARMA model filters white noise: input $f_w(\omega) = \sigma_w^2$, weights $a_j = \psi_j$.
+- So $A(\omega) = \psi(e^{-2\pi i\omega}) = \theta(e^{-2\pi i\omega}) / \phi(e^{-2\pi i\omega})$.
+- Then $f_x(\omega) = \sigma_w^2\,|\theta(e^{-2\pi i\omega})|^2 / |\phi(e^{-2\pi i\omega})|^2$, the formula from before.
+- Every filter in the opening table has an $|A(\omega)|^2$ that says which cycles it keeps.
+
+## Difference and moving average filters
+
+- **First difference** ($a_0 = 1$, $a_1 = -1$): $|A(\omega)|^2 = 2[1 - \cos(2\pi\omega)]$. Small at low frequencies, large at high ones: a **high-pass** filter.
+- **Centered 2x12 moving average** ($a_{\pm 6} = \tfrac{1}{24}$, $a_k = \tfrac{1}{12}$ for $|k| \le 5$):
+$$
+A(\omega) = \tfrac{1}{12}\Big[1 + \cos(12\pi\omega) + 2\textstyle\sum_{k=1}^{5}\cos(2\pi\omega k)\Big] .
+$$
+It keeps $\omega$ below about $.05$ (periods longer than 20 months): a **low-pass** filter.
+
+## Frequency responses of filters we have used
+
+```{r}
+#| echo: false
+#| fig-height: 4.2
+#| fig-width: 11
+om <- seq(0, .5, length.out = 1000)
+freq_resp <- function(a, lags) sapply(om, function(w) Mod(sum(a * exp(-2i * pi * w * lags)))^2)
+alpha <- .3
+par(mfrow = c(2, 2), mar = c(3.2, 3.5, 1.8, 1), mgp = c(2, .6, 0))
+plot(om, freq_resp(c(.5, rep(1, 11), .5) / 12, -6:6), type = "l", col = 4, lwd = 2,
+     xlab = "", ylab = "|A|^2", main = "Centered 2x12 moving average")
+abline(v = (1:6) / 12, lty = 3, col = 2)
+plot(om, freq_resp(c(1, -1), 0:1), type = "l", col = 4, lwd = 2,
+     xlab = "", ylab = "|A|^2", main = "First difference")
+abline(v = (1:6) / 12, lty = 3, col = 2)
+plot(om, freq_resp(c(1, -1), c(0, 12)), type = "l", col = 4, lwd = 2,
+     xlab = "frequency", ylab = "|A|^2", main = "Seasonal difference (lag 12)")
+abline(v = (1:6) / 12, lty = 3, col = 2)
+plot(om, alpha^2 / (1 - 2 * (1 - alpha) * cos(2 * pi * om) + (1 - alpha)^2),
+     type = "l", col = 4, lwd = 2, xlab = "frequency", ylab = "|A|^2",
+     main = "Simple exponential smoothing, alpha = .3")
+abline(v = (1:6) / 12, lty = 3, col = 2)
+```
+
+Red lines: the yearly cycle and its harmonics, $\omega = k/12$. The 2x12 average and the seasonal difference are zero there.
+
+## Filtering SOI
+
+```{r}
+soi_diff <- diff(soi)
+soi_ma   <- stats::filter(soi, c(.5, rep(1, 11), .5) / 12, sides = 2)
+soi_ma_ar <- spec.ar(na.omit(soi_ma), plot = FALSE, n.freq = 1000)
+```
+
+```{r}
+#| echo: false
+sp_ma <- as.vector(soi_ma_ar$spec)
+pk_ma <- which(diff(sign(diff(sp_ma))) == -2) + 1
+ma_pk <- round(12 / soi_ma_ar$freq[pk_ma[which.max(sp_ma[pk_ma])]])
+```
+
+- The difference keeps the fast wiggles; the moving average keeps the slow swings.
+- The AR spectrum of the smoothed series has its main peak at a `r ma_pk`-month cycle and no yearly peak.
+
+## Filtering SOI
+
+```{r}
+#| echo: false
+#| fig-height: 4.2
+#| fig-width: 10
+par(mfrow = c(3, 1), mar = c(2, 4, 1.6, 1), mgp = c(2.2, .7, 0))
+plot(soi, col = 4, main = "SOI", ylab = "", xlab = "")
+plot(soi_diff, col = 4, main = "First difference (high-pass)", ylab = "", xlab = "")
+plot(soi_ma, col = 4, main = "Centered 2x12 moving average (low-pass)", ylab = "", xlab = "")
+```
+
+## Phase: when filters shift cycles in time
+
+- Write $A(\omega) = |A(\omega)|e^{-i\phi(\omega)}$. The **phase** $\phi(\omega)$ shifts a cycle at frequency $\omega$ by $\phi(\omega)/(2\pi\omega)$ time points.
+- Symmetric filters ($a_j = a_{-j}$) have real $A(\omega)$ and zero phase: peaks and troughs stay in place. That is why trend filters are centered.
+- A pure delay $y_t = x_{t-D}$ has $A(\omega) = e^{-2\pi i\omega D}$, phase $2\pi\omega D$.
+- One-sided filters, such as the first difference or exponential smoothing, shift cycles in time. An exponentially smoothed series lags behind the data.
+
+## Hearing a filter
+
+Two filters applied to the chord:
+
+```{r}
+chord_lo <- stats::filter(chord, rep(1 / 50, 50), sides = 1)  # low-pass
+chord_hi <- diff(chord)   # high-pass
+save_wav <- function(y, file) {
+  y <- as.numeric(na.omit(y))
+  y <- round(y / max(abs(y)) * 20000)   # same peak loudness
+  writeWave(Wave(left = y, samp.rate = fs, bit = 16), file)
+}
+save_wav(chord_lo, "audio/chord_lowpass.wav")
+save_wav(chord_hi, "audio/chord_highpass.wav")
+```
+
+The 50-point average has $A(\omega) = 0$ at multiples of $44100/50 = 882$ Hz.
+
+## Squared frequency response at each tone {.smaller}
+
+```{r}
+#| echo: false
+tones <- c(220, 330, 660, 880)
+gain_lo <- sapply(tones / fs, function(w) Mod(sum(exp(-2i * pi * w * 0:49)) / 50)^2)
+gain_hi <- 2 * (1 - cos(2 * pi * tones / fs))
+gains <- data.frame(Tone = paste(tones, "Hz"),
+                    lo = round(gain_lo, 3),
+                    hi = round(gain_hi / gain_hi[1], 1))
+knitr::kable(gains, col.names = c("Tone", "50-point average", "First difference, relative to 220 Hz"))
+```
+
+- The average keeps the low tone and almost removes 880 Hz.
+- The difference boosts 880 Hz power `r gains$hi[4]` times relative to 220 Hz.
+
+## Listen
+
+Original:
+
+<audio controls src="audio/synth1.wav"></audio>
+
+Low-pass (50-point moving average):
+
+<audio controls src="audio/chord_lowpass.wav"></audio>
+
+High-pass (first difference):
+
+<audio controls src="audio/chord_highpass.wav"></audio>
+
+# Case study: brain imaging
+
+## fMRI data
+
+- BOLD signal (blood oxygen level, a measure of brain activity) at eight brain locations, from `astsa::fmri1`.
+- A stimulus was on for 32 seconds, then off for 32 seconds, repeated. One full cycle takes 64 seconds.
+- One observation every 2 seconds, $n = 128$. The stimulus cycle is 32 points, so $\omega = 1/32 \approx .031$.
+- We compare a cortex location (`cort1`) with a thalamus location (`thal1`).
+
+## fMRI: the two series
+
+```{r}
+#| echo: false
+#| fig-height: 4.2
+#| fig-width: 10
+cort <- fmri1[, "cort1"]
+thal <- fmri1[, "thal1"]
+secs <- 2 * (1:128)
+par(mfrow = c(2, 1), mar = c(3.5, 4, 1.6, 1), mgp = c(2.2, .7, 0))
+plot(secs, cort, type = "l", col = 4, ylim = c(-.8, .8), main = "Cortex (cort1)", xlab = "", ylab = "BOLD")
+abline(v = seq(0, 256, by = 64), lty = 3, col = "gray50")
+plot(secs, thal, type = "l", col = 4, ylim = c(-.8, .8), main = "Thalamus (thal1)", xlab = "seconds", ylab = "BOLD")
+abline(v = seq(0, 256, by = 64), lty = 3, col = "gray50")
+```
+
+Same vertical scale on both panels. Gray lines are 64 seconds apart, one stimulus cycle.
+
+## fMRI: AR spectra
+
+```{r}
+sp_cort <- spec.ar(cort, plot = FALSE, n.freq = 500)
+sp_thal <- spec.ar(thal, plot = FALSE, n.freq = 500)
+c(sp_cort$method, sp_thal$method)
+```
+
+```{r}
+#| echo: false
+spc <- as.vector(sp_cort$spec)
+pkc <- which(diff(sign(diff(spc))) == -2) + 1
+pkc <- sort(pkc[order(-spc[pkc])][1:3])
+cort_peaks <- round(sp_cort$freq[pkc], 3)
+ratio_ct <- round(max(spc) / max(sp_thal$spec))
+```
+
+- `spec.ar()` picks the AR order by AIC for each series separately.
+
+## fMRI: AR spectra
+
+```{r}
+#| echo: false
+#| fig-height: 4
+#| fig-width: 10
+par_small()
+plot(sp_cort$freq, sp_cort$spec, type = "l", col = 4, lwd = 2, log = "y",
+     ylim = range(sp_cort$spec, sp_thal$spec),
+     xlab = "frequency (cycles per 2-second observation)", ylab = "spectrum (log scale)")
+lines(sp_thal$freq, sp_thal$spec, col = 2, lwd = 2)
+abline(v = c(1, 3, 5) / 32, lty = 3)
+legend("topright", c("cortex", "thalamus"), col = c(4, 2), lwd = 2, bty = "n")
+```
+
+Cortex peaks at `r cort_peaks[1]`, `r cort_peaks[2]` and `r cort_peaks[3]`, close to $1/32$, $3/32$ and $5/32$.
+
+## Reading the fMRI spectra
+
+- **Cortex:** a strong peak at the stimulus frequency $1/32$. This region follows the on/off pattern.
+- The on/off stimulus is shaped like a square wave, not a sine. A square wave has harmonics only at odd multiples, so the smaller peaks sit near $3/32$ and $5/32$, with none at $2/32$.
+- **Thalamus:** its largest peak is about `r ratio_ct` times lower than the cortex peak. This region responds only weakly to the stimulus.
+
+## Filtering out the stimulus cycle
+
+```{r}
+cort_ma <- stats::filter(cort, c(.5, rep(1, 31), .5) / 32, sides = 2)
+round(c(var(cort), var(cort_ma, na.rm = TRUE)), 4)
+```
+
+- A centered 2x32 moving average: the 2x12 trend filter stretched to one stimulus period.
+- Its frequency response is zero at $1/32$ and every multiple, so it removes the stimulus cycle and all its harmonics.
+
+## Filtering out the stimulus cycle
+
+```{r}
+#| echo: false
+#| fig-height: 4
+#| fig-width: 10
+par_small()
+plot(secs, cort, type = "l", col = "gray60", xlab = "seconds", ylab = "BOLD", ylim = c(-.7, 1))
+lines(secs, cort_ma, col = 4, lwd = 2)
+legend("topright", c("cortex", "after 2x32 moving average"), col = c("gray60", 4), lwd = c(1, 2), bty = "n")
+```
+
+The variance falls from `r formatC(var(cort), format = "f", digits = 4)` to `r formatC(var(cort_ma, na.rm = TRUE), format = "f", digits = 4)`. Almost all the variation in this region is the response to the stimulus.
+
+# Case study: a wearable on a runner
+
+## Accelerometer data
+
+- Raw accelerometer recorded during a 25-minute outdoor run (`adeptdata::acc_running`), 100 samples per second.
+- The sensor is clipped to the left shoe, just below the ankle.
+- We use 20 seconds of the total acceleration $\sqrt{x^2 + y^2 + z^2}$, starting one minute into the run.
+- Same step as the guitar note: a 4-point moving average, then every 4th sample. That gives 25 samples per second and a folding frequency of 12.5 Hz.
+
+## Accelerometer data: code
+
+```{r}
+run   <- subset(acc_running, loc_id == "left_ankle")
+total <- sqrt(run$x^2 + run$y^2 + run$z^2)      # total acceleration
+seg   <- total[6001:8000]                       # 20 seconds
+seg_ma <- stats::filter(seg, rep(1 / 4, 4), sides = 1)
+ankle  <- na.omit(seg_ma)[seq(1, length(seg) - 4, by = 4)]  # 25/sec
+sp_run <- spec.ar(ankle, plot = FALSE, n.freq = 1000)
+sp_run$method
+```
+
+## Five seconds of running
+
+```{r}
+#| echo: false
+#| fig-height: 4
+#| fig-width: 10
+run_secs <- (seq_along(ankle) - 1) / 25
+keep5 <- run_secs < 5
+par_small()
+plot(run_secs[keep5], ankle[keep5], type = "l", col = 4,
+     xlab = "seconds", ylab = "total acceleration (g)")
+```
+
+The same shape repeats over and over: one pattern per stride of the left foot.
+
+## Spectrum of the run
+
+```{r}
+#| echo: false
+#| fig-height: 4
+#| fig-width: 10
+spr <- as.vector(sp_run$spec)
+hz_run <- sp_run$freq * 25
+pkr <- which(diff(sign(diff(spr))) == -2) + 1
+pkr <- sort(pkr[order(-spr[pkr])][1:5])
+run_peaks <- round(hz_run[pkr], 2)
+stride_hz <- run_peaks[1]
+par_small()
+plot(hz_run, spr, type = "l", col = 4, lwd = 2, log = "y",
+     xlab = "frequency (Hz)", ylab = "AR spectrum (log scale)")
+abline(v = stride_hz * 1:9, lty = 3, col = 2)
+```
+
+Peaks at `r paste(run_peaks, collapse = ", ")` Hz. Red lines: multiples of `r stride_hz` Hz.
+
+## Reading the running spectrum
+
+- **`r stride_hz` Hz, the fundamental:** the sensor is on one foot, so its pattern repeats once per stride, about `r round(60 * stride_hz)` strides per minute.
+- **`r run_peaks[2]` Hz, twice that:** the step rate. Each stride is two steps, so about `r round(120 * stride_hz)` steps per minute. This is the largest peak.
+- **The rest:** further harmonics that describe the shape of each stride.
+
+## Filtering: the first difference
+
+```{r}
+ankle_d <- diff(ankle)          # change in acceleration
+sp_d <- spec.ar(ankle_d, plot = FALSE, n.freq = 1000)
+```
+
+```{r}
+#| echo: false
+at_hz <- function(s, f) as.vector(s$spec)[which.min(abs(s$freq * 25 - f))]
+r_before <- round(at_hz(sp_run, run_peaks[1]) / at_hz(sp_run, run_peaks[4]), 1)
+r_after  <- round(at_hz(sp_d, run_peaks[1]) / at_hz(sp_d, run_peaks[4]), 1)
+```
+
+- The first difference is a high-pass filter. On acceleration it gives the change in acceleration, which highlights sudden impacts.
+- Before differencing, the `r run_peaks[1]` Hz peak is `r r_before` times the `r run_peaks[4]` Hz peak. After, it is `r r_after` times.
+
+## Filtering: the first difference
+
+```{r}
+#| echo: false
+#| fig-height: 4
+#| fig-width: 11
+par(mfrow = c(1, 2), mar = c(4, 4, 2, 1), mgp = c(2.2, .7, 0))
+plot(hz_run, spr, type = "l", col = 4, lwd = 2, log = "y", main = "Total acceleration",
+     xlab = "frequency (Hz)", ylab = "AR spectrum (log scale)")
+abline(v = stride_hz * 1:9, lty = 3, col = 2)
+plot(sp_d$freq * 25, sp_d$spec, type = "l", col = 4, lwd = 2, log = "y", main = "After first difference",
+     xlab = "frequency (Hz)", ylab = "AR spectrum (log scale)")
+abline(v = stride_hz * 1:9, lty = 3, col = 2)
+```
+
+The slow stride rhythm is turned down and the fast harmonics are turned up, as $|A(\omega)|^2 = 2[1 - \cos(2\pi\omega)]$ predicts.
+
+# Summary
+
+## What we covered
+
+- Many tools from this course are linear filters: trend moving averages, differences, exponential smoothing, and ARMA models applied to white noise.
+- The spectral density spreads the variance of a stationary series over frequency. The periodogram estimates it by regressing the data on sines and cosines at $j/n$.
+- The raw periodogram is noisy. `spec.ar()` fits an AR($p$) and gives a smooth estimate.
+- A filter multiplies the spectrum by $|A(\omega)|^2$, which tells us which cycles it keeps.
