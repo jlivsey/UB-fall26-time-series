@@ -1,0 +1,921 @@
+---
+title: "Estimating Oxygen Uptake (VO2) from a Running Watch"
+subtitle: "STA 571 Final Project"
+author: "Lily Dimmig"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    code-summary: "Show code"
+    embed-resources: true
+    fig-width: 8
+    fig-height: 4.5
+execute:
+  warning: false
+  message: false
+editor: visual
+---
+
+```{r setup}
+library(tidyverse)
+library(xgboost)
+library(patchwork)
+
+theme_set(theme_minimal(base_size = 12))
+set.seed(11302026)
+
+cols <- c(Speed = "#eb6834", HR = "#d6204f", VO2 = "#2a78d6")
+```
+
+# 1. The Problem
+
+## Background
+
+VO~2~ max reflects your body's potential oxygen uptake while being pushed to the absolute maximum during a workout. To break it down further, the V is for volume, O~2~ is for oxygen, and max is for the maximum, expressed in milliliters of oxygen your body uses per kilogram of body weight per minute of exercise (mL/kg/min). Our bodies always require oxygen, even at rest, and the demand increases as one starts to move around. Oxygen is the key to aerobic energy production, which is the process of transforming the energy from macronutrients (carbohydrates, fats) into fuel for the muscle cells; a larger VO~2~ max implies that your body can carry a greater volume of oxygen to supply the muscle cells with the energy needed to sustain a hard-effort workout.
+
+VO~2~ max has emerged as one number that encapsulates cardiorespiratory fitness, or how well the heart, lungs, circulatory system and muscle cells work together. Because low fitness is strongly associated with cardiovascular disease and early death (Kodama et al., 2009), knowing an individual's VO~2~ max has become important in the health realm. Typical VO~2~ max tests are performed in a laboratory and involve running on a treadmill while wearing a mask that analyzes oxygen consumption with each breath. Most people do not have access to this setup, so there is a need for an algorithm that can estimate VO~2~ from measurements a device can record.
+
+## The company's question
+
+A company that makes GPS running watches records heart rate (HR) and speed at every second, but its watch cannot measure VO~2~. The company asks: **how accurately can a runner's VO~2~ be predicted, moment by moment, from what the watch records (HR, speed and the runner's profile), for a runner the model has never seen? Does the recent history of HR and speed improve the prediction over the current values alone?**
+
+## The decision and how quality is measured
+
+Current VO~2~ max features rely on a rough formula. If VO~2~ can be predicted accurately for new runners, those features can rely on a learned model that can be tailored more towards an individual. If not, then VO~2~ max should be reported through the most optimal model or formula (produce the lowest error) as an estimate with a range.
+
+I plan to measure quality on runners held out from model fitting using the RMSE, MAE and bias (positive means overestimating, negative means underestimating) of VO~2~ over all moments, and the same three measures for each test's **peak** VO~2~ (the highest 5-second value), since the watch reports that as VO~2~ max. All errors are in mL/kg/min.
+
+## What is known at the moment of prediction
+
+At the moment of prediction, the information available to the watch is the time since the test started, speed and HR at the current time and earlier, total distance traveled so far, and the runner's age, weight, height and sex. VCO~2~, breathing rate (RR) and ventilation (VE) are also in the data set, but they, like VO~2~, require lab equipment to measure, so they were used for exploration only. What is unknown at prediction time is the runner's future speed and HR. Every model's input is therefore something the watch could know at that exact moment.
+
+# 2. Exploratory data analysis
+
+## Structure of the data
+
+The data are graded treadmill tests from a single sports lab (the Exercise Physiology and Human Performance Lab at the University of Malaga, published on PhysioNet). Each test starts with walking, the speed then rises (steadily in most tests, in steps in some) until the runner is exhausted, and the test ends with a recovery period at low speed. The lab recorded one row per breath, every 1 to 3 seconds. I averaged each test into 5-second intervals, so every test is an evenly spaced series of speed (km/h), HR (beats per minute) and VO~2~, which I divide by body weight to get VO~2~ per kilogram. Any empty 5-second interval was filled by linear interpolation between the preceding and following measurements.
+
+```{r load-data}
+base <- "https://physionet.org/files/treadmill-exercise-cardioresp/1.0.1/"
+measure_all <- read_csv(paste0(base, "test_measure.csv"), show_col_types = FALSE)
+subjects    <- read_csv(paste0(base, "subject-info.csv"), show_col_types = FALSE)
+
+measure <- measure_all |>
+  filter(any(!is.na(VO2)), .by = ID_test)    # some tests have no oxygen data
+n_no_VO2 <- n_distinct(measure_all$ID_test) - n_distinct(measure$ID_test)
+
+# linear interpolation over missing values
+fill_gaps <- function(t, x) {
+  if (sum(!is.na(x)) < 2) return(x)
+  approx(t, x, xout = t, rule = 2)$y
+}
+
+# average each test into 5-second intervals, then fill the few empty intervals
+step <- 5
+tests <- measure |>
+  mutate(time = floor(time / step) * step) |>
+  group_by(ID_test, ID, time) |>
+  summarise(across(c(Speed, HR, VO2, VCO2, RR, VE), \(x) mean(x, na.rm = TRUE)),
+            .groups = "drop_last") |>
+  complete(time = seq(min(time), max(time), by = step)) |>
+  mutate(across(c(Speed, HR, VO2, VCO2, RR, VE), \(x) fill_gaps(time, x))) |>
+  ungroup() |>
+  left_join(select(subjects, ID_test, Age, Weight, Height, Sex, Humidity, Temperature),
+            by = "ID_test") |>
+  mutate(VO2_kg = VO2 / Weight)
+
+n_rows_raw   <- nrow(tests)
+n_tests_raw  <- n_distinct(tests$ID_test)
+n_people_raw <- n_distinct(tests$ID)
+med_rows     <- median(count(tests, ID_test)$n)
+med_minutes  <- med_rows * step / 60
+```
+
+After removing `r n_no_VO2` tests with no oxygen data, there are `r n_tests_raw` tests on `r n_people_raw` people, about `r format(round(n_rows_raw, -3), big.mark = ",")` five-second rows. The median test has `r med_rows` rows, about `r round(med_minutes)` minutes. The natural groups are people, and some people were tested more than once.
+
+```{r tbl-structure}
+#| label: tbl-structure
+#| tbl-cap: "Number of tests per person."
+tests |> distinct(ID, ID_test) |> count(ID) |>
+  count(n, name = "people") |>
+  rename(`tests per person` = n) |>
+  knitr::kable()
+```
+
+```{r profile}
+profile <- tests |> distinct(ID_test, ID, Age, Weight, Height, Sex)   # one row per test
+share_male   <- mean(profile$Sex == 0)
+share_female <- mean(profile$Sex == 1)
+```
+
+About `r round(100 * share_male)`% of tests are from male runners (coded 0) and `r round(100 * share_female)`% from female runners (coded 1). This imbalance matters because male and female runners have different VO~2~ ranges, so results for the smaller group are less certain. Additional profile statistics (age, height and weight) are shown in @tbl-profile.
+
+```{r tbl-profile}
+#| label: tbl-profile
+#| tbl-cap: "Profile summary, one row per test."
+profile |>
+  select(Age, Weight, Height) |>
+  pivot_longer(everything(), names_to = "Variable", values_to = "value") |>
+  mutate(Variable = factor(Variable, levels = c("Age", "Weight", "Height"),
+                           labels = c("Age (years)", "Weight (kg)", "Height (cm)"))) |>
+  group_by(Variable) |>
+  summarise(Mean = mean(value), SD = sd(value), Min = min(value),
+            Median = median(value), Max = max(value)) |>
+  knitr::kable(digits = 1)
+```
+
+```{r fig-boxplots}
+#| label: fig-boxplots
+#| fig-cap: "Box plots of the watch measurements and VO2 (top) and the runner profile (bottom)."
+#| fig-height: 5.5
+b1 <- tests |>
+  select(Speed, HR, VO2_kg) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "value") |>
+  ggplot(aes(x = variable, y = value)) +
+  geom_boxplot(fill = "#2a78d6", alpha = 0.5) +
+  facet_wrap(~variable, scales = "free", nrow = 1) +
+  labs(x = NULL, y = NULL) +
+  theme(axis.text.x = element_blank())
+
+b2 <- tests |>
+  distinct(ID_test, Age, Weight, Height) |>
+  pivot_longer(-ID_test, names_to = "variable", values_to = "value") |>
+  ggplot(aes(x = variable, y = value)) +
+  geom_boxplot(fill = "#eb6834", alpha = 0.5) +
+  facet_wrap(~variable, scales = "free", nrow = 1) +
+  labs(x = NULL, y = NULL) +
+  theme(axis.text.x = element_blank())
+
+b1 / b2
+```
+
+## Missing values, impossible values, and recording changes
+
+```{r low-hr}
+# missing values in every column (only temperature and humidity)
+na_counts <- colSums(is.na(tests))
+na_counts[na_counts > 0]
+
+# tests where HR is below 40 for at least 5 rows in a row (25 seconds)
+low_hr_tests <- tests |>
+  arrange(ID_test, time) |>
+  group_by(ID_test) |>
+  summarise(
+    longest_low = {
+      r <- rle(HR < 40)                          # runs of TRUE (low) and FALSE (not low)
+      if (any(r$values)) max(r$lengths[r$values]) else 0
+    },
+    n_low = sum(HR < 40),                        # total low rows, consecutive or not
+    first_low_time = if (any(HR < 40)) min(time[HR < 40]) else NA_real_,
+    min_hr = min(HR)
+  ) |>
+  filter(longest_low >= 5) |>
+  arrange(desc(longest_low))
+
+n_removed   <- nrow(low_hr_tests)
+share_start <- mean(low_hr_tests$first_low_time == 0, na.rm = TRUE)
+
+tests <- filter(tests, !ID_test %in% low_hr_tests$ID_test)
+n_tests_clean <- n_distinct(tests$ID_test)
+```
+
+The only missing values were in temperature and humidity, which were not features we were originally interested in, so those were ignored. I searched for outliers in speed, HR and VO~2~ with summaries and box plots (@fig-boxplots). The only implausible values were extremely low heart rates. Most were brief, lasting only 5 to 10 seconds, and often at the start of a test, which is consistent with a sensor start-up artifact, so those tests were left in the data set. However, **`r n_removed` tests had HR below 40 beats/min for at least 25 seconds (5 rows in a row)**, which is not physiologically credible, so I removed those tests from the training and test data (@tbl-lowhr). A real watch would also produce sensor and start-up errors, so this cleaning makes the problem somewhat easier and more idealistic than reality.
+
+```{r tbl-lowhr}
+#| label: tbl-lowhr
+#| tbl-cap: "Tests removed for HR below 40 for at least 25 seconds."
+low_hr_tests |> knitr::kable(digits = 1)
+```
+
+Of the removed tests, `r round(100 * share_start)`% had their first low-HR reading at the very start of the test, which fits the sensor start-up explanation. After removal, `r n_tests_clean` tests remain.
+
+## Plots that shaped the model
+
+**A single test (speed, HR and VO~2~ over time).** All three features have similar shapes: they increase gradually to a peak and then drop during the recovery period (@fig-example). Looking closely, the line representing speed moves first, with HR and VO~2~ following with a delay. This suggested that the recent speed history carries information about current VO~2~.
+
+```{r fig-example}
+#| label: fig-example
+#| fig-cap: "Speed, HR and VO2 over time for six randomly chosen tests (speed is multiplied by 5 so all three series fit on one axis)."
+#| fig-height: 5.5
+pick <- sample(unique(tests$ID_test), 6)
+
+tests |>
+  filter(ID_test %in% pick) |>
+  transmute(ID_test, minutes = time / 60, HR,
+            `Speed x 5` = Speed * 5, `VO2 (mL/kg/min)` = VO2_kg) |>
+  pivot_longer(-c(ID_test, minutes)) |>
+  ggplot(aes(minutes, value, colour = name)) +
+  geom_line() +
+  facet_wrap(~ID_test, scales = "free_x") +
+  scale_colour_manual(values = c(HR = "#d6204f", `Speed x 5` = "#eb6834",
+                                 `VO2 (mL/kg/min)` = "#2a78d6")) +
+  labs(x = "minutes", y = NULL, colour = NULL) +
+  theme(legend.position = "bottom")
+```
+
+**VO~2~ against speed and against HR.** Both relationships are curved and widely spread (@fig-scatter). The treadmill is set to fixed speeds, so the points form vertical stripes; the same speed can give very different VO~2~ measurements. For instance, 5 km/h is the speed used both at the beginning of a test and in recovery right after a hard effort. This told me a straight line in current speed and HR is limited, and that I need the runner's profile, the history, and a model that can adapt to the curvature of the data.
+
+```{r fig-scatter}
+#| label: fig-scatter
+#| fig-cap: "VO2 per kilogram against speed (left) and HR (right), all 5-second rows, with a smooth curve."
+p1 <- ggplot(tests, aes(Speed, VO2_kg)) +
+  geom_point(alpha = 0.05, size = 0.5) + geom_smooth(colour = "red") +
+  labs(x = "Speed (km/h)", y = "VO2 (mL/kg/min)")
+p2 <- ggplot(tests, aes(HR, VO2_kg)) +
+  geom_point(alpha = 0.05, size = 0.5) + geom_smooth(colour = "red") +
+  labs(x = "HR (beats/min)", y = "VO2 (mL/kg/min)")
+p1 + p2
+```
+
+```{r fig-ccf}
+#| label: fig-ccf
+#| fig-cap: "Average cross-correlation between changes in speed (or HR) and changes in VO2. For speed, negative lags mean speed changes come first; for HR, positive lags mean HR changes come after VO2 changes."
+ccf_avg <- function(var) {
+  r <- tests |>
+    group_by(ID_test) |>
+    filter(n() > 60) |>
+    summarise(r = list(ccf(diff(.data[[var]]), diff(VO2_kg),
+                           lag.max = 24, plot = FALSE)$acf[, 1, 1]),
+              .groups = "drop")
+  tibble(variable = var, lag_steps = -24:24,
+         avg = colMeans(do.call(rbind, r$r), na.rm = TRUE))
+}
+
+ccf_df <- bind_rows(ccf_avg("Speed"), ccf_avg("HR")) |>
+  mutate(lag_s = lag_steps * step,
+         variable = factor(variable, levels = c("Speed", "HR"),
+                           labels = c("Speed changes vs VO2 changes", "HR changes vs VO2 changes")))
+
+speed_peak_s <- ccf_df |> filter(startsWith(as.character(variable), "Speed"), lag_s < 0) |>
+  slice_max(avg, n = 1) |> pull(lag_s) |> abs()
+hr_peak_s <- ccf_df |> filter(startsWith(as.character(variable), "HR"), lag_s > 0) |>
+  slice_max(avg, n = 1) |> pull(lag_s)
+
+ggplot(ccf_df, aes(lag_s, avg)) +
+  geom_col(width = 3, fill = "#2a78d6") +
+  geom_vline(xintercept = 0, colour = "grey40") +
+  facet_wrap(~variable, ncol = 1) +
+  labs(x = "lag (seconds)", y = "average cross-correlation of changes")
+```
+
+**Cross-correlation of changes.** To measure the delays, I computed the cross-correlation between 5-second changes in speed (or HR) and changes in VO~2~ for each test and averaged them across tests (@fig-ccf). Speed changes show up in VO~2~ over about 15 to 60 seconds, with a peak near `r speed_peak_s` seconds and a smaller immediate response. HR changes are roughly simultaneous with VO~2~ changes, with the strongest correlation when HR trails VO~2~ by about `r hr_peak_s` seconds. Therefore, I expect the past minute of speed values to help predict VO~2~, and the history of HR to help less, since HR already moves almost together with VO~2~. To help build the models, different X matrix features were created.
+
+# 3. Feature engineering
+
+All models use the following inputs, built within each test:
+
+| Feature group | Features | Why it carries information |
+|------------------------|------------------------|------------------------|
+| Now | speed, HR, time since the start | HR rises with effort, and speed sets the energy cost of running |
+| Profile | age, weight, height, sex | the same HR and speed give a different VO~2~ for different bodies and levels of fitness |
+| Lags | speed 5, 15, 30, 45 and 60 seconds ago; HR 5 and 10 seconds ago | VO~2~ responds to a change in speed with a delay of tens of seconds (see the cross-correlation) |
+| Changes | change in speed and HR over the past 30 and 60 seconds | shows whether the runner is speeding up or slowing down |
+| Workload | maximum HR so far in the test, total distance so far | summarizes how hard the runner has already worked, which matters for the slow decline of VO~2~ in recovery |
+
+**Avoiding look-ahead.** Every feature at the current time $t$ uses only the current and earlier rows of the same test (lags, running maximum and cumulative distance), and each test is processed separately so nothing crosses between tests. At the start of a test, the missing earlier rows reuse the first row in order to keep the first minute of measurements. I checked this by cutting a test off at 300 seconds and rebuilding the features. The features at the remaining rows did not change, signaling no data leakage.
+
+```{r features}
+add_features <- function(d) {
+  d |>
+    arrange(ID_test, time) |>      # rows in time order inside each test
+    group_by(ID_test) |>           # everything below is done one test at a time
+    mutate(
+      # past values: 5, 15, 30, 45 and 60 seconds ago (first rows reuse the first value)
+      Speed_lag1  = lag(Speed, 1,  default = first(Speed)),
+      Speed_lag3  = lag(Speed, 3,  default = first(Speed)),
+      Speed_lag6  = lag(Speed, 6,  default = first(Speed)),
+      Speed_lag9  = lag(Speed, 9,  default = first(Speed)),
+      Speed_lag12 = lag(Speed, 12, default = first(Speed)),
+      HR_lag1     = lag(HR, 1,  default = first(HR)),
+      HR_lag2     = lag(HR, 2,  default = first(HR)),
+      HR_lag6     = lag(HR, 6,  default = first(HR)),
+      HR_lag12    = lag(HR, 12, default = first(HR)),
+
+      # change over the last 30 seconds and 1 minute
+      Speed_change     = Speed - Speed_lag6,
+      HR_change        = HR - HR_lag6,
+      Speed_change_min = Speed - Speed_lag12,
+      HR_change_min    = HR - HR_lag12,
+
+      # how hard the runner has worked so far
+      HR_max_so_far = cummax(HR),
+      distance_km   = cumsum(Speed * step / 3600)   # km/h x hours per 5 seconds
+    ) |>
+    ungroup()
+}
+
+feat <- add_features(tests)
+
+# inputs known only at the current moment vs. current moment plus history
+x_now <- c("time", "Speed", "HR", "Age", "Weight", "Height", "Sex")
+
+x_hist <- c(x_now,
+            "Speed_lag1", "Speed_lag3", "Speed_lag6", "Speed_lag9", "Speed_lag12",
+            "HR_lag1", "HR_lag2",
+            "Speed_change", "HR_change", "Speed_change_min", "HR_change_min",
+            "HR_max_so_far", "distance_km")
+
+x_hist_minute <- c(x_now,
+            "Speed_lag1", "Speed_lag3", "Speed_lag6", "Speed_lag9", "Speed_lag12",
+            "HR_lag1", "HR_lag2",
+            "Speed_change_min", "HR_change_min",
+            "HR_max_so_far", "distance_km")
+
+# lab-only measurements, used only as a reference ceiling (a watch cannot measure these)
+x_everything <- c(x_hist, "RR", "VE", "VCO2")
+```
+
+```{r leakage-check}
+# look-ahead check: cut one test off at 300 seconds and rebuild the features
+one <- filter(tests, ID_test == tests$ID_test[97])
+full_version <- add_features(one)
+cut_version  <- add_features(filter(one, time <= 300))
+
+# TRUE means the first rows are identical, so nothing looked ahead
+all.equal(full_version[1:nrow(cut_version), x_hist], cut_version[, x_hist])
+```
+
+# 4. Modeling
+
+Before any model was fit, the data were split by person into fitting, validation and test groups. The reasoning and group sizes are described in Section 5.
+
+```{r split}
+# people whose ID is divisible by 5 form the company's test set
+test_ids  <- unique(feat$ID[feat$ID %% 5 == 0])
+train_ids <- setdiff(unique(feat$ID), test_ids)
+
+# 20% of the remaining people are the validation set
+val_ids <- sample(train_ids, round(0.2 * length(train_ids)))
+fit_ids <- setdiff(train_ids, val_ids)
+
+fit_data   <- filter(feat, ID %in% fit_ids)     # to fit models
+val_data   <- filter(feat, ID %in% val_ids)     # to compare models and choose settings
+train_data <- filter(feat, ID %in% train_ids)   # fit + validation, for the final refit
+test_data  <- filter(feat, ID %in% test_ids)    # used once, at the end
+
+fit_now  <- select(fit_data, VO2_kg, all_of(x_now))
+fit_hist <- select(fit_data, VO2_kg, all_of(x_hist))
+```
+
+```{r scoring-functions}
+# bias = predicted - measured
+score_model <- function(data, predicted, name) {
+  error <- predicted - data$VO2_kg
+
+  peaks <- data |>
+    mutate(pred_value = predicted) |>
+    group_by(ID_test) |>
+    summarise(true_peak = max(VO2_kg), pred_peak = max(pred_value)) |>
+    mutate(peak_error = pred_peak - true_peak)
+
+  tibble(model = name,
+         bias = mean(error),
+         RMSE = sqrt(mean(error^2)),
+         MAE = mean(abs(error)),
+         peak_bias = mean(peaks$peak_error),
+         peak_RMSE = sqrt(mean(peaks$peak_error^2)),
+         peak_MAE = mean(abs(peaks$peak_error)))
+}
+
+# the same scores in four equal chunks of each test (0-25%, 26-50%, 51-75%, 76-100%)
+score_by_part <- function(data, predicted, name) {
+  data |>
+    mutate(pred_value = predicted) |>
+    group_by(ID_test) |>
+    mutate(part = ntile(time, 4)) |>
+    ungroup() |>
+    mutate(error = pred_value - VO2_kg,
+           part = factor(part, levels = 1:4,
+                         labels = c("0-25%", "26-50%", "51-75%", "76-100%"))) |>
+    group_by(part) |>
+    summarise(bias = mean(error),
+              RMSE = sqrt(mean(error^2)),
+              MAE = mean(abs(error)),
+              n = n(),
+              .groups = "drop") |>
+    mutate(model = name, .before = 1)
+}
+
+# ACSM equation: speed in km/h converted to meters per minute, walking below 7 km/h
+acsm_predict <- function(d) {
+  m_per_min <- d$Speed * 1000 / 60
+  ifelse(d$Speed < 7, 3.5 + 0.1 * m_per_min, 3.5 + 0.2 * m_per_min)
+}
+```
+
+## Baselines
+
+The first baseline used was an ACSM metabolic equation for level walking and running (American College of Sports Medicine, *ACSM's Guidelines for Exercise Testing and Prescription*), which uses speed only. With speed $v$ in meters per minute,
+
+$$\text{VO}_2 = 3.5 + 0.1\,v \ \text{(walking)}, \qquad \text{VO}_2 = 3.5 + 0.2\,v \ \text{(running)},$$
+
+where 3.5 mL/kg/min is resting oxygen uptake. The full equations have an extra term for treadmill incline (1.8 × speed × grade), which disappears because the treadmill grade was set to 0%. Speeds are recorded in km/h, so I converted them to meters per minute to be used in the equation. ACSM gives the walking equation for roughly 50 to 100 meters per minute and the running equation above 134 meters per minute, so I chose 7 km/h as the switch point. Since the data records speed in steps of 0.1 km/h, the speeds observed are in steps of 100/60 meters per minute.
+
+The second baseline is a linear regression of VO~2~ per kilogram on current speed and HR. It represents the basics a watch records, with no information about the person or the past.
+
+```{r baselines}
+lm_base <- lm(VO2_kg ~ Speed + HR, data = fit_data)
+
+results_val <- bind_rows(
+  score_model(val_data, acsm_predict(val_data), "ACSM formula"),
+  score_model(val_data, predict(lm_base, val_data), "lm: Speed + HR"))
+
+gv <- function(m, col, d = 2) round(results_val[[col]][results_val$model == m], d)
+```
+
+On the validation runners, the ACSM formula has RMSE `r gv("ACSM formula", "RMSE")` and the speed-and-HR regression has `r gv("lm: Speed + HR", "RMSE")`. Letting the model choose its own coefficients lowers every error score by a large amount, so almost any model will look good against the textbook equation. I therefore use the speed-and-HR regression as the main benchmark, and still report the ACSM formula because it is what the company currently uses.
+
+## Model 1: regression with lagged inputs
+
+The first model is a linear regression with lagged inputs. For test $j$ at time $t$, with runner profile $\mathbf{z}_j$ and time-varying workload features $\mathbf{w}_{jt}$ (time, the 30- and 60-second changes, the maximum HR so far and the distance so far),
+
+$$\frac{\text{VO}_{2,jt}}{W_j} = \beta_0 + \sum_{s \in S}\theta_s\,\text{Speed}_{j,t-s} + \sum_{s \in H}\phi_s\,\text{HR}_{j,t-s} + \boldsymbol\gamma^\top\mathbf{z}_j + \boldsymbol\delta^\top\mathbf{w}_{jt} + \varepsilon_{jt},$$
+
+where $W_j$ is body weight, $S = \{0, 5, 15, 30, 45, 60\}$ seconds are the speed lags and $H = \{0, 5, 10\}$ seconds are the HR lags. The coefficients are found by least squares, which picks the values that make the squared prediction errors on the training runners as small as possible. This is the distributed-lag idea from class: the lags let the effect of effort be spread over the recent past.
+
+```{r lag-comparison}
+lm_now  <- lm(VO2_kg ~ ., data = fit_now)
+lm_hist <- lm(VO2_kg ~ ., data = fit_hist)
+
+lag_sets <- list(
+  "now only"                        = x_now,
+  "now, no profile"                 = c("time", "Speed", "HR"),
+  "+ early speed lags"              = c(x_now, "Speed_lag3", "Speed_lag6"),
+  "+ late speed lags"               = c(x_now, "Speed_lag9", "Speed_lag12"),
+  "+ all speed lags"                = c(x_now, "Speed_lag3", "Speed_lag6", "Speed_lag9", "Speed_lag12"),
+  "+ early HR lags"                 = c(x_now, "HR_lag1", "HR_lag2"),
+  "+ all HR lags"                   = c(x_now, "HR_lag1", "HR_lag2", "HR_lag6"),
+  "+ both lags"                     = c(x_now, "Speed_lag3", "Speed_lag6", "Speed_lag9", "Speed_lag12",
+                                        "HR_lag1", "HR_lag2", "HR_lag6"),
+  "+ changes (30 sec) and workload" = c(x_now, "Speed_change", "HR_change", "HR_max_so_far", "distance_km"),
+  "+ changes (1 min) and workload"  = c(x_now, "Speed_change_min", "HR_change_min", "HR_max_so_far", "distance_km"),
+  "+ lags, 1-min changes, workload" = x_hist_minute,
+  "+ lags, changes, workload"       = x_hist,
+  "everything (lab-only reference)" = x_everything
+)
+
+lag_results <- bind_rows(lapply(names(lag_sets), function(nm) {
+  m <- lm(reformulate(lag_sets[[nm]], "VO2_kg"), data = fit_data)
+  score_model(val_data, predict(m, val_data), nm)
+}))
+
+# best watch-feasible set (the lab-only reference is excluded)
+best_lag <- lag_results |>
+  filter(!startsWith(model, "everything")) |>
+  slice_min(RMSE, n = 1)
+```
+
+```{r tbl-lags}
+#| label: tbl-lags
+#| tbl-cap: "Linear regression with different sets of inputs, scored on the validation runners."
+lag_results |> select(model, bias, RMSE, MAE) |> knitr::kable(digits = 2)
+```
+
+I chose this model because it is easy to interpret and because fitting it with and without the lags answers the company's second question directly. I compared several sets of inputs on the validation runners (@tbl-lags). Among the sets a watch could use, the lowest validation RMSE (`r round(best_lag$RMSE, 2)`) came from "`r best_lag$model`". Adding the lags alone lowered the RMSE by `r round(lag_results$RMSE[lag_results$model == "now only"] - lag_results$RMSE[lag_results$model == "+ both lags"], 2)` mL/kg/min compared with current values only. The last row adds the lab-only measures (RR, VE, VCO~2~) as a ceiling and is not something a watch could use.
+
+## Model 2: gradient boosting
+
+The second model to be explored was gradient boosted machine learning (XGBoost). This method builds one prediction from many small trees, each fit to what the previous trees got wrong:
+
+$$F_0(\mathbf{x}) = \bar y, \qquad F_m(\mathbf{x}) = F_{m-1}(\mathbf{x}) + \eta\, h_m(\mathbf{x}), \qquad h_m(\mathbf{x}) = \sum_k c_{mk}\,\mathbf{1}\{\mathbf{x} \in R_{mk}\},$$
+
+where $h_m$ is a small regression tree that splits the inputs into regions $R_{mk}$ and predicts a constant $c_{mk}$ in each, fit to the residuals $y - F_{m-1}(\mathbf{x})$, and $\eta$ is the learning rate. The final prediction is $F_M(\mathbf{x})$ after $M$ rounds.
+
+I chose it because it extends the linear model in the two ways the diagnostics asked for: it can follow a curved relationship, and it can pick up interactions (for example, how HR relates to VO~2~ differently at high effort and in recovery) without my having to write them down. It also trains in seconds on over 100,000 rows. The settings I tuned on the validation runners were tree depth, learning rate $\eta$, minimum weight per leaf and the number of rounds. Each tree used 80% of the rows and 80% of the features.
+
+```{r xgb-tuning}
+# xgboost wants a numeric matrix plus the target, wrapped in a DMatrix
+make_dm <- function(d, cols) xgb.DMatrix(as.matrix(d[, cols]), label = d$VO2_kg)
+
+xgb_params <- function(depth, eta = 0.1, min_child_weight = 1, subsample = 0.8) {
+  list(objective = "reg:squarederror", eta = eta, max_depth = depth,
+       min_child_weight = min_child_weight, subsample = subsample,
+       colsample_bytree = 0.8, seed = 22)
+}
+
+# predict from a fitted model for any data frame
+xgb_pred <- function(model, d, cols) predict(model, xgb.DMatrix(as.matrix(d[, cols])))
+
+# try each combination; early stopping finds the best number of rounds for each
+tune_xgb <- function(dfit, dval) {
+  grid <- expand.grid(depth = c(4, 6, 8), eta = c(0.05, 0.1),
+                      min_child_weight = c(1, 10, 50))
+  grid$best_rounds <- NA
+  grid$val_RMSE <- NA
+
+  for (i in 1:nrow(grid)) {
+    m <- xgb.train(
+      params = xgb_params(grid$depth[i], grid$eta[i], grid$min_child_weight[i]),
+      data = dfit, nrounds = 1000, evals = list(val = dval),
+      early_stopping_rounds = 30, verbose = 0)
+    log <- attributes(m)$evaluation_log
+    grid$best_rounds[i] <- which.min(log$val_rmse)
+    grid$val_RMSE[i]    <- min(log$val_rmse)
+  }
+  grid
+}
+
+# fit one model using a chosen row of the tuning table
+fit_best <- function(best, dtrain) {
+  xgb.train(params = xgb_params(best$depth, best$eta, best$min_child_weight),
+            data = dtrain, nrounds = best$best_rounds, verbose = 0)
+}
+
+dfit_now  <- make_dm(fit_data, x_now);  dval_now  <- make_dm(val_data, x_now)
+dfit_hist <- make_dm(fit_data, x_hist); dval_hist <- make_dm(val_data, x_hist)
+
+tune_now  <- tune_xgb(dfit_now,  dval_now)
+tune_hist <- tune_xgb(dfit_hist, dval_hist)
+
+best_now  <- tune_now[which.min(tune_now$val_RMSE), ]
+best_hist <- tune_hist[which.min(tune_hist$val_RMSE), ]
+
+# the "check": a typical default setting from the same grid, for comparison
+default_hist <- filter(tune_hist, depth == 6, eta == 0.1, min_child_weight == 1)
+
+xgb_now     <- fit_best(best_now,     dfit_now)
+xgb_default <- fit_best(default_hist, dfit_hist)
+xgb_hist    <- fit_best(best_hist,    dfit_hist)
+
+results_val <- bind_rows(
+  results_val,
+  score_model(val_data, predict(lm_now,  val_data), "lm: now + profile"),
+  score_model(val_data, predict(lm_hist, val_data), "lm: + history"),
+  score_model(val_data, xgb_pred(xgb_now,     val_data, x_now),  "xgboost: now + profile"),
+  score_model(val_data, xgb_pred(xgb_default, val_data, x_hist), "xgboost: + history, default settings"),
+  score_model(val_data, xgb_pred(xgb_hist,    val_data, x_hist), "xgboost: + history, tuned"))
+```
+
+```{r fig-tuning}
+#| label: fig-tuning
+#| fig-cap: "Validation RMSE for every boosting setting tried (model with history)."
+tune_hist |>
+  ggplot(aes(factor(depth), val_RMSE, colour = factor(min_child_weight),
+             group = factor(min_child_weight))) +
+  geom_line() + geom_point(size = 2) +
+  facet_wrap(~eta, labeller = label_both) +
+  labs(x = "tree depth", y = "validation RMSE (mL/kg/min)", colour = "min leaf weight")
+```
+
+## Other models considered
+
+The other models from class are ARIMA, regression with ARIMA errors, VAR, state space models and exponential smoothing. Their autoregressive and error terms need the runner's **past VO~2~**, which the watch does not have, so at prediction time they would reduce to the regression part. Regression with ARIMA errors can still improve the estimation of coefficients and standard errors, but not the predictions for a new runner.
+
+A **random runner effect** (a mixed model with a random intercept for each person) would let every runner have their own baseline VO~2~ beyond what speed, HR and profile explain. That is exactly the kind of error seen in the worst test (Section 5), where the model is too low by a growing amount, and it would account for the correlation between rows of the same runner. However, a new runner's effect is unknown, so predictions would use the average effect and the accuracy for new runners would barely change. It would help only if the watch had some calibration measurement for the runner, which I list under next steps.
+
+## Diagnostics
+
+```{r diag-data}
+val_check <- val_data |>
+  mutate(pred_lm   = predict(lm_hist, val_data),
+         pred_xgb  = xgb_pred(xgb_hist, val_data, x_hist),
+         resid_lm  = VO2_kg - pred_lm,
+         resid_xgb = VO2_kg - pred_xgb,
+         minutes = cut(time / 60, c(0, 2, 5, 10, 15, 20, 40), include.lowest = TRUE))
+
+# average residual autocorrelation across validation tests
+res_acf <- val_check |>
+  group_by(ID_test) |>
+  filter(n() > 60) |>
+  summarise(r = list(acf(resid_lm, lag.max = 30, plot = FALSE)$acf[-1, 1, 1]),
+            .groups = "drop")
+acf_avg <- tibble(lag_s = (1:30) * step,
+                  acf = colMeans(do.call(rbind, res_acf$r), na.rm = TRUE))
+
+acf1     <- round(acf_avg$acf[1], 2)
+neg_share <- mean(val_check$pred_lm < 0)
+sd_lm    <- sd(val_check$resid_lm)
+sd_xgb   <- sd(val_check$resid_xgb)
+```
+
+```{r fig-lm-diag}
+#| label: fig-lm-diag
+#| fig-cap: "Linear model with history on the validation runners: residuals against predicted VO2 (left) and average residual autocorrelation (right)."
+r1 <- ggplot(val_check, aes(pred_lm, resid_lm)) +
+  geom_point(alpha = 0.05, size = 0.5) +
+  geom_hline(yintercept = 0, colour = "red") +
+  labs(x = "predicted VO2", y = "residual")
+
+r2 <- ggplot(acf_avg, aes(lag_s, acf)) +
+  geom_col(width = 3, fill = "#2a78d6") +
+  labs(x = "lag (seconds)", y = "average residual autocorrelation")
+
+r1 + r2
+```
+
+For the linear model, the residuals fan out as predicted VO~2~ increases, so predictions are more accurate early in the test, when the runner is not working hard, than near peak effort (@fig-lm-diag). This is important since the error is largest where VO~2~ max is measured. The residuals also cluster at predicted values of about 15 to 30 and show a downward trend, with `r round(100 * neg_share, 1)`% of the predictions being below zero, which is impossible. A purely linear model is therefore not good at capturing the curved nature of the data. The residuals are also strongly correlated in time: the average autocorrelation at 5 seconds is about `r acf1` and fades over one to two minutes. The model misses some of the dynamics, and its standard errors and p-values would be too optimistic, so I judge models by their error on held-out runners instead.
+
+```{r fig-xgb-diag}
+#| label: fig-xgb-diag
+#| fig-cap: "Boosted model with history on the validation runners: residuals against predicted VO2 (top left), residuals by minutes into the test (top right) and variable importance (bottom)."
+#| fig-height: 6
+d1 <- ggplot(val_check, aes(pred_xgb, resid_xgb)) +
+  geom_point(alpha = 0.05, size = 0.5) +
+  geom_hline(yintercept = 0, colour = "red") +
+  labs(x = "predicted VO2", y = "residual")
+
+d2 <- ggplot(val_check, aes(minutes, resid_xgb)) +
+  geom_boxplot() +
+  labs(x = "minutes into the test", y = "residual")
+
+# which features did the model rely on? 
+importance <- xgb.importance(model = xgb_hist)
+top_feats  <- paste(head(importance$Feature, 3), collapse = ", ")
+d3 <- ggplot(importance, aes(Gain, reorder(Feature, Gain))) +
+  geom_col(fill = "#2a78d6") + labs(y = NULL)
+
+(d1 + d2) / d3
+```
+
+The boosted model has residuals with a tighter spread and less trend: the residual standard deviation on the validation runners is `r round(sd_xgb, 2)` compared with `r round(sd_lm, 2)` for the linear model (@fig-xgb-diag). Its three most important inputs by gain were `r top_feats`, which can be compared with the delayed response to speed seen in the cross-correlation.
+
+```{r fig-val-examples}
+#| label: fig-val-examples
+#| fig-cap: "Measured and predicted VO2 for six validation tests from the linear and boosted models."
+#| fig-height: 5.5
+pick_lm <- sample(unique(val_check$ID_test), 6)
+
+val_check |>
+  filter(ID_test %in% pick_lm) |>
+  transmute(ID_test, minutes = time / 60, measured = VO2_kg,
+            `linear (history)` = pred_lm, `boosting (history)` = pred_xgb) |>
+  pivot_longer(-c(ID_test, minutes)) |>
+  ggplot(aes(minutes, value, colour = name)) +
+  geom_line(linewidth = 0.7) +
+  facet_wrap(~ID_test, scales = "free_x") +
+  scale_colour_manual(values = c(measured = "black", `linear (history)` = "#2a78d6",
+                                 `boosting (history)` = "#d6204f")) +
+  labs(x = "minutes", y = "VO2 (mL/kg/min)", colour = NULL) +
+  theme(legend.position = "bottom")
+```
+
+# 5. Validation and results
+
+## Splitting the data
+
+I split the data by person (`ID`), not by test (`ID_test`), because some people were tested more than once and the rows of one runner with multiple tests would look alike. Every person whose ID is divisible by 5 (last digit 0 or 5, about 20% of people) is in the test set. This creates a test set of runners the models have never seen, which is what the company cares about. Within the remaining 80%, I randomly set aside 20% of the people as a validation set for comparing models and choosing settings, and used the other 80% to fit them.
+
+```{r tbl-split}
+#| label: tbl-split
+#| tbl-cap: "People, tests and 5-second rows in each group."
+split_tbl <- bind_rows(fit = fit_data, validation = val_data, test = test_data, .id = "group") |>
+  group_by(group) |>
+  summarise(people = n_distinct(ID), tests = n_distinct(ID_test), rows = n(), .groups = "drop") |>
+  arrange(match(group, c("fit", "validation", "test")))
+
+split_tbl |> knitr::kable(format.args = list(big.mark = ","))
+sp <- function(grp, col) format(split_tbl[[col]][split_tbl$group == grp], big.mark = ",")
+```
+
+In the end, there were `r sp("fit", "people")` people (`r sp("fit", "tests")` tests) to fit the models, `r sp("validation", "people")` people (`r sp("validation", "tests")` tests) to compare settings, and `r sp("test", "people")` people (`r sp("test", "tests")` tests, `r sp("test", "rows")` rows) held out as the test set.
+
+## How I chose settings using only the training data
+
+All choices were made on the validation people: the input sets for the linear model, and the depth, learning rate, minimum leaf weight and number of rounds for boosting. I tried depths of 4, 6 and 8, learning rates of 0.05 and 0.1, minimum leaf weights of 1, 10 and 50, and up to 1,000 rounds with early stopping once the validation error had not improved for 30 rounds (@fig-tuning). The best setting had a depth of `r best_hist$depth`, $\eta$ = `r best_hist$eta`, minimum leaf weight of `r best_hist$min_child_weight` and `r best_hist$best_rounds` rounds, with validation RMSE `r round(best_hist$val_RMSE, 2)`, compared with `r round(default_hist$val_RMSE, 2)` for a typical default setting. After choosing, I refit every model on all training people (fitting plus validation) and scored it on the test runners once.
+
+```{r tbl-val}
+#| label: tbl-val
+#| tbl-cap: "Validation scores (used to choose models and settings)."
+results_val |> knitr::kable(digits = 2)
+```
+
+```{r final-fits}
+dtrain_now  <- make_dm(train_data, x_now)
+dtrain_hist <- make_dm(train_data, x_hist)
+
+final_lm_base <- lm(VO2_kg ~ Speed + HR, data = train_data)
+final_lm_now  <- lm(VO2_kg ~ ., data = select(train_data, VO2_kg, all_of(x_now)))
+final_lm_hist <- lm(VO2_kg ~ ., data = select(train_data, VO2_kg, all_of(x_hist)))
+final_xgb_now     <- fit_best(best_now,     dtrain_now)
+final_xgb_default <- fit_best(default_hist, dtrain_hist)
+final_xgb_hist    <- fit_best(best_hist,    dtrain_hist)
+
+results_test <- bind_rows(
+  score_model(test_data, acsm_predict(test_data), "ACSM formula"),
+  score_model(test_data, predict(final_lm_base, test_data), "lm: Speed + HR"),
+  score_model(test_data, predict(final_lm_now,  test_data), "lm: now + profile"),
+  score_model(test_data, predict(final_lm_hist, test_data), "lm: + history"),
+  score_model(test_data, xgb_pred(final_xgb_now,     test_data, x_now),  "xgboost: now + profile"),
+  score_model(test_data, xgb_pred(final_xgb_default, test_data, x_hist), "xgboost: + history, default settings"),
+  score_model(test_data, xgb_pred(final_xgb_hist,    test_data, x_hist), "xgboost: + history, tuned"))
+
+by_part_test <- bind_rows(
+  score_by_part(test_data, acsm_predict(test_data), "ACSM formula"),
+  score_by_part(test_data, predict(final_lm_base, test_data), "lm: Speed + HR"),
+  score_by_part(test_data, predict(final_lm_now,  test_data), "lm: now + profile"),
+  score_by_part(test_data, predict(final_lm_hist, test_data), "lm: + history"),
+  score_by_part(test_data, xgb_pred(final_xgb_now,     test_data, x_now),  "xgboost: now + profile"),
+  score_by_part(test_data, xgb_pred(final_xgb_default, test_data, x_hist), "xgboost: + history, default settings"),
+  score_by_part(test_data, xgb_pred(final_xgb_hist,    test_data, x_hist), "xgboost: + history, tuned"))
+
+# helpers for the numbers quoted in the text
+g  <- function(m, col, d = 2) round(results_test[[col]][results_test$model == m], d)
+gp <- function(m, p, d = 1) round(by_part_test$RMSE[by_part_test$model == m & by_part_test$part == p], d)
+
+# predictions of the final tuned model, test by test
+test_pred <- test_data |>
+  mutate(pred_xgb = xgb_pred(final_xgb_hist, test_data, x_hist),
+         error = pred_xgb - VO2_kg)
+
+test_rmse <- test_pred |>
+  group_by(ID_test) |>
+  summarise(ID = first(ID),
+            RMSE = sqrt(mean(error^2)),
+            bias = mean(error),
+            minutes = n() * step / 60,
+            peak_VO2 = max(VO2_kg),
+            Age = first(Age), Weight = first(Weight), Sex = first(Sex),
+            .groups = "drop")
+
+best3  <- test_rmse |> slice_min(RMSE, n = 3)
+worst3 <- test_rmse |> slice_max(RMSE, n = 3)
+
+peaks <- test_pred |>
+  group_by(ID_test) |>
+  summarise(true_peak = max(VO2_kg), pred_peak = max(pred_xgb))
+peak_slope <- unname(coef(lm(pred_peak ~ true_peak, data = peaks))[2])
+```
+
+## How the models compare
+
+As mentioned earlier, the data were split by subject ID so that the models are tested on runners they have never seen. The final models chosen to test were the ACSM formula (most basic and naive), a linear regression with only speed and HR predictors (another baseline), linear regression with current and runner-specific profile information, linear regression with current and past information from the prior minute, XGBoost with current and runner-specific profile information, and XGBoost with current, runner-specific profile and past information from the prior minute (with default and with tuned settings). All models were retrained using the entire training set and then tested on the test set once.
+
+```{r tbl-results}
+#| label: tbl-results
+#| tbl-cap: "Test-set scores for every model (mL/kg/min). Bias is predicted minus measured."
+results_test |> select(model, bias, RMSE, MAE) |> knitr::kable(digits = 2)
+```
+
+```{r fig-bars}
+#| label: fig-bars
+#| fig-cap: "Test RMSE and MAE for every model."
+model_levels <- results_test$model
+
+results_test |>
+  select(model, RMSE, MAE) |>
+  pivot_longer(c(RMSE, MAE), names_to = "metric") |>
+  mutate(model = factor(model, levels = rev(model_levels))) |>
+  ggplot(aes(value, model, fill = metric)) +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = c(RMSE = "#2a78d6", MAE = "#eb6834")) +
+  labs(x = "error (mL/kg/min)", y = NULL, fill = NULL)
+```
+
+Presented in @tbl-results and @fig-bars, the overall test RMSE and MAE decrease as the models become more complex: the ACSM formula has RMSE `r g("ACSM formula", "RMSE")`, the speed-and-HR regression `r g("lm: Speed + HR", "RMSE")`, the linear lagged regression `r g("lm: + history", "RMSE")`, and the tuned boosted model with history `r g("xgboost: + history, tuned", "RMSE")` (MAE `r g("xgboost: + history, tuned", "MAE")`). It is worth highlighting that the RMSE (`r g("lm: + history", "RMSE")`) and MAE (`r g("lm: + history", "MAE")`) of the best linear lagged model is still compared against `r g("xgboost: now + profile", "RMSE")` and `r g("xgboost: now + profile", "MAE")` for the simplest boosted model. The overall biases of the fitted models are small (at most `r round(max(abs(results_test$bias[results_test$model != "ACSM formula"])), 2)` in absolute value), so most of the error is scatter and not a consistent shift. Tuning moved the test RMSE from `r g("xgboost: + history, default settings", "RMSE")` with default settings to `r g("xgboost: + history, tuned", "RMSE")` tuned.
+
+**History helps.** Within each model family, adding the past lags, changes and workload as predictors decreased the RMSE by about `r round(100 * (1 - g("lm: + history", "RMSE") / g("lm: now + profile", "RMSE")))`% for the linear model and `r round(100 * (1 - g("xgboost: + history, tuned", "RMSE") / g("xgboost: now + profile", "RMSE")))`% for boosting. This answers the company's second question: the recent history of HR and speed does improve the prediction over the current values alone.
+
+**Peak VO~2~ (VO~2~ max).** Since we are concerned with how well the models predict VO~2~ max, it is vital to also compare the peak errors (@tbl-peak). The peak errors are larger than the overall errors. The optimal linear regression with lagged regressors misses a test's peak by `r g("lm: + history", "peak_MAE")` mL/kg/min on average (MAE) while the tuned boosted model misses by `r g("xgboost: + history, tuned", "peak_MAE")`. The peak bias of the boosted model is `r g("xgboost: + history, tuned", "peak_bias")`, and because bias is predicted minus measured, `r if (g("xgboost: + history, tuned", "peak_bias") < 0) "a negative value means it tends to **underpredict**" else "a positive value means it tends to **overpredict**"` a runner's VO~2~ max. The linear lagged model's peak bias is `r g("lm: + history", "peak_bias")`.
+
+```{r tbl-peak}
+#| label: tbl-peak
+#| tbl-cap: "Peak VO2 errors on the test runners (mL/kg/min)."
+results_test |> select(model, peak_bias, peak_RMSE, peak_MAE) |> knitr::kable(digits = 2)
+```
+
+```{r fig-peak}
+#| label: fig-peak
+#| fig-cap: "Predicted against measured peak VO2 for each test runner (tuned boosting with history). The red line is perfect prediction; the blue line is the fitted trend."
+ggplot(peaks, aes(true_peak, pred_peak)) +
+  geom_point(alpha = 0.5) +
+  geom_abline(colour = "red") +
+  geom_smooth(method = "lm", se = FALSE, colour = "#2a78d6", linewidth = 0.7) +
+  labs(x = "measured peak VO2 (mL/kg/min)", y = "predicted peak VO2")
+```
+
+In @fig-peak, the fitted slope of predicted peak on measured peak is `r round(peak_slope, 2)`. A slope below 1 means the watch tends to overpredict VO~2~ max at lower true values and underpredict it at higher true values, so predictions are pulled toward the middle.
+
+## Where each model does well and where it fails
+
+```{r tbl-part}
+#| label: tbl-part
+#| tbl-cap: "Test RMSE by part of the test (mL/kg/min)."
+by_part_test |>
+  select(model, part, RMSE) |>
+  pivot_wider(names_from = part, values_from = RMSE) |>
+  knitr::kable(digits = 2)
+```
+
+```{r fig-part}
+#| label: fig-part
+#| fig-cap: "Test RMSE by part of the test for every model."
+ggplot(by_part_test, aes(part, RMSE, colour = model, group = model)) +
+  geom_line() + geom_point(size = 2) +
+  labs(x = "part of the test", y = "test RMSE (mL/kg/min)", colour = NULL) +
+  theme(legend.position = "bottom", legend.direction = "vertical")
+```
+
+Overall, all of the models had their lowest RMSE (most accurate predictions) during the first half of the test (@tbl-part, @fig-part). This is in part due to the fact that there is little variation between runners when they are exerting low amounts of energy. All models had an increase in error during the third quarter of the test, indicative of the ramping of effort and reaching VO~2~ max. However, the RMSE of the models that include the historical lags decreased when going from the third to the fourth quarter (the tuned boosted model goes from `r gp("xgboost: + history, tuned", "51-75%")` to `r gp("xgboost: + history, tuned", "76-100%")`), while the RMSE of the models that rely on current information increased over the same time frame (the boosted model with current information goes from `r gp("xgboost: now + profile", "51-75%")` to `r gp("xgboost: now + profile", "76-100%")`). The ACSM formula is far worse in the last quarter (`r gp("ACSM formula", "76-100%")`). This aligns with the idea that models using only current information mispredict VO~2~ during the recovery period, when HR remains high (slowly decreasing) while the speed is sharply reduced, and VO~2~ itself declines gradually depending on how hard the runner had just been working.
+
+```{r fig-bestworst}
+#| label: fig-bestworst
+#| fig-cap: "Measured and predicted VO2 for the three best (lowest RMSE) and three worst (highest RMSE) test runners, tuned boosting with history."
+#| fig-height: 5.5
+label_df <- bind_rows(best3, worst3) |>
+  mutate(panel = paste0(ID_test, "  (RMSE ", round(RMSE, 1), ")"))
+
+test_pred |>
+  inner_join(select(label_df, ID_test, panel), by = "ID_test") |>
+  mutate(panel = factor(panel, levels = label_df$panel)) |>
+  ggplot(aes(time / 60)) +
+  geom_line(aes(y = VO2_kg, colour = "measured"), linewidth = 0.8) +
+  geom_line(aes(y = pred_xgb, colour = "predicted"), linewidth = 0.8) +
+  facet_wrap(~panel, ncol = 3, scales = "free_x") +
+  scale_colour_manual(values = c(measured = "black", predicted = "#d6204f")) +
+  labs(x = "minutes", y = "VO2 (mL/kg/min)", colour = NULL) +
+  theme(legend.position = "bottom")
+```
+
+Taking the best overall performing model (XGBoost with all history predictors), I looked at the measured and predicted VO~2~ for the lowest and highest error tests (@fig-bestworst). The test with the largest RMSE is `r worst3$ID_test[1]` (RMSE `r round(worst3$RMSE[1], 1)`, bias `r round(worst3$bias[1], 1)`). Looking at its speed and HR (@fig-worst), nothing looks odd. The model gets the timing of the ramping effort, the peak and the recovery period about right, but `r if (worst3$bias[1] < 0) "underestimates" else "overestimates"` VO~2~. This suggests a runner-specific difference in oxygen uptake, in which the watch inputs are unable to distinguish the runner from an average runner.
+
+```{r fig-worst}
+#| label: fig-worst
+#| fig-cap: "The test with the largest error: measured and predicted VO2 (top), HR and speed (bottom; speed multiplied by 5)."
+#| fig-height: 5.5
+w <- test_pred |> filter(ID_test == worst3$ID_test[1]) |> mutate(minutes = time / 60)
+
+pw1 <- ggplot(w, aes(minutes)) +
+  geom_line(aes(y = VO2_kg, colour = "measured"), linewidth = 0.8) +
+  geom_line(aes(y = pred_xgb, colour = "predicted"), linewidth = 0.8) +
+  scale_colour_manual(values = c(measured = "black", predicted = "#d6204f")) +
+  labs(x = NULL, y = "VO2 (mL/kg/min)", colour = NULL)
+
+pw2 <- w |>
+  transmute(minutes, HR, `Speed x 5` = Speed * 5) |>
+  pivot_longer(-minutes) |>
+  ggplot(aes(minutes, value, colour = name)) +
+  geom_line(linewidth = 0.8) +
+  scale_colour_manual(values = c(HR = "#d6204f", `Speed x 5` = "#eb6834")) +
+  labs(x = "minutes", y = NULL, colour = NULL)
+
+pw1 / pw2 + plot_layout(heights = c(2, 1))
+```
+
+**Error by sex.** Only about `r round(100 * share_female)`% of tests are from female runners, so I also checked whether the model is equally accurate for both groups (@tbl-sex).
+
+```{r tbl-sex}
+#| label: tbl-sex
+#| tbl-cap: "Test scores of the tuned boosted model with history, by sex (0 = male, 1 = female)."
+test_pred |>
+  group_by(Sex) |>
+  summarise(tests = n_distinct(ID_test),
+            bias = mean(error),
+            RMSE = sqrt(mean(error^2)),
+            MAE = mean(abs(error)),
+            .groups = "drop") |>
+  knitr::kable(digits = 2)
+```
+
+**Runners with more than one test.** Some people in the test set were measured more than once, which lets me check whether the model's miss is a repeatable trait of the runner (@fig-repeat).
+
+```{r fig-repeat}
+#| label: fig-repeat
+#| fig-cap: "Bias of the tuned boosted model for a runner's first test against their second test (each point is one runner with at least two tests in the test set)."
+repeat_runners <- test_rmse |>
+  mutate(test_no = as.numeric(sub(".*_", "", ID_test))) |>
+  group_by(ID) |>
+  filter(n() >= 2) |>
+  arrange(test_no, .by_group = TRUE) |>
+  slice_head(n = 2) |>
+  mutate(k = row_number()) |>
+  ungroup() |>
+  select(ID, k, bias, RMSE) |>
+  pivot_wider(names_from = k, values_from = c(bias, RMSE))
+
+n_repeat  <- nrow(repeat_runners)
+cor_bias  <- round(cor(repeat_runners$bias_1, repeat_runners$bias_2), 2)
+
+ggplot(repeat_runners, aes(bias_1, bias_2)) +
+  geom_hline(yintercept = 0, colour = "grey60") +
+  geom_vline(xintercept = 0, colour = "grey60") +
+  geom_point(alpha = 0.7) +
+  geom_smooth(method = "lm", se = FALSE, colour = "#2a78d6", linewidth = 0.7) +
+  labs(x = "bias in first test (mL/kg/min)", y = "bias in second test (mL/kg/min)")
+```
+
+Among the `r n_repeat` runners with at least two tests in the test set, the correlation between the model's bias in their first and second test is `r cor_bias`. `r if (!is.na(cor_bias) && cor_bias > 0.3) "This suggests that a runner's miss tends to repeat from test to test, so a calibration measurement or several workouts could correct part of it." else "This suggests that the miss is not strongly repeatable from one test to the next, so a single calibration would help less than I hoped."`
+
+# 6. Recommendation
+
+In this problem, we are looking to discover whether VO~2~ can be accurately predicted based on features that a running watch can observe and store. The data set was collected in a single laboratory using the treadmill test, so these are true measured VO~2~ values for each subject, and we can see which features best explain VO~2~ levels. It is imperative that the subjects were pushed to true exhaustion to provide an accurate reporting of VO~2~ max.
+
+**Answer to the company.** Yes: the quantities the watch records (HR, speed and the runner's profile), together with past values and levels of change in these variables, predict VO~2~ for new runners far better than the standard textbook equation. The best model, boosted trees with history, has test RMSE `r g("xgboost: + history, tuned", "RMSE")` and MAE `r g("xgboost: + history, tuned", "MAE")` mL/kg/min, compared with `r g("ACSM formula", "RMSE")` and `r g("ACSM formula", "MAE")` for the ACSM formula. Recent history improves the prediction, mainly by capturing the delayed response to speed and the slow decline in recovery. The peak is harder to predict, with a typical error of about `r g("xgboost: + history, tuned", "peak_MAE")` mL/kg/min, so I recommend reporting any VO~2~ max measurement with a range, with a statement that the watch may require multiple trials or calibration to narrow it. The model may not give the most accurate reading at the maximum, but it captures the rising and falling pattern of VO~2~ well.
+
+**How much to trust it.** The data comes from one lab, on a treadmill, with precise heart-rate equipment, and the runners were pushed to exhaustion, which a real watch user may not do. The following would change the results:
+
+- **Weather** (heat and humidity), **hills** and **incline**: the treadmill grade was 0%, so the model never saw them.
+- **Outdoor running**, where speed fluctuates and is not set by a belt.
+- **Watch readings**: this data used measurements from more precise equipment and HR monitors. A wrist HR may be less reliable and need a longer calibration period, and I removed the tests with long stretches of low HR, which a watch would produce.
+- **Who is in the data**: only about `r round(100 * share_female)`% of tests are from female runners, and the ages are mostly young adults, so accuracy for other groups is uncertain.
+- **Runner-specific differences** that speed and HR cannot see, such as test `r worst3$ID_test[1]`, will remain.
+
+**What I would do next.** With more time or more data, I would (1) collect field data from watches with a portable gas analyzer; (2) add per-runner calibration, for example from one measured test, which would also let a random runner effect improve predictions (the check on runners with several tests above speaks to how much this could help); (3) report an uncertainty interval for every prediction, especially for VO~2~ max.
+
+# References
+
+- American College of Sports Medicine. *ACSM's Guidelines for Exercise Testing and Prescription*, metabolic calculations for walking and running. Wolters Kluwer. *(add the edition and year of your copy)*
+- Kodama, S., et al. (2009). Cardiorespiratory fitness as a quantitative predictor of all-cause mortality and cardiovascular events in healthy men and women: a meta-analysis. *JAMA*, 301(19), 2024-2035.
+- Exercise Physiology and Human Performance Lab, University of Malaga. Treadmill exercise cardiorespiratory data, version 1.0.1. PhysioNet. https://physionet.org/content/treadmill-exercise-cardioresp/1.0.1/
+- *VO~2~ Max: How To Measure and Improve It.* *(add the publisher, date and URL of the source you used for the VO~2~ max definition)*
