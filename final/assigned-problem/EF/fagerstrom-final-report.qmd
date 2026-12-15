@@ -1,0 +1,1638 @@
+---
+title: "Music Apps"
+subtitle: "517 Final Project"
+author: "Emily Fagerstrom"
+date: today
+format:
+  pdf:
+    pdf-engine: pdflatex
+    latex-auto-install: false
+    latex-tinytex: false    
+    toc: true
+    toc-depth: 3
+    toc-title: "Contents"
+    number-sections: true
+    colorlinks: true
+    geometry:
+      - top=1in
+      - bottom=1in
+      - left=1in
+      - right=1in
+    fontsize: 11pt
+    linestretch: 1.15
+    fig-pos: "H"
+execute:
+  echo: true
+  warning: false
+  message: false
+  fig-width: 8
+  fig-height: 5
+  fig-dpi: 150
+---
+
+
+# Objective
+
+Create a chord recognition app.
+
+# Exploratory Data Analysis
+
+## Data Set
+
+The data set contains audio .wav files, sampled at 44100 Hz, and .jams files which indicate the chord changes and the time at which they occur.  Five guitar players played three songs in each of five genres (bossa nova, jazz, funk, rock, and singer-songwriter).  They played each song a few different ways (different keys, different speeds, and both as a solo and as accompaniment).  For example, the file `03_Jazz2-187-F#_comp` was played by Player 3, playing Jazz Piece 2, at a speed of 187 Beats per minute, in the key of F#, as accompaniment.  Audio clips were in general 20-50 seconds long. 
+
+
+![](files1.png){width=50%}
+
+![](files2.png){width=50%}
+
+
+
+The .jams files contained data of the form:
+
+```{r, echo=FALSE}
+library(tidyverse)
+library(jsonlite)
+library(tuneR)
+library(seewave)
+library(ranger)
+library(zoo)
+
+dir <- "guitarset"
+
+# the 180 accompaniment recordings
+recordings <- tibble(name = sub("\\.jams$", "",
+                                list.files(file.path(dir, "annotation"), "_comp\\.jams$"))) |>
+  separate_wider_regex(name, c(player = "\\d+", "_", style = "[A-Za-z]+", piece = "\\d",
+                               "-", tempo = "\\d+", "-", key = "[A-G][b#]?", "_comp"),
+                       cols_remove = FALSE) |>
+  mutate(tempo = as.numeric(tempo))
+
+# chord chart for one recording
+read_chords <- function(name) {
+  j <- fromJSON(file.path(dir, "annotation", paste0(name, ".jams")), simplifyVector = FALSE)
+  ns <- map_chr(j$annotations, "namespace")
+  chords <- j$annotations[[which(ns == "chord")[1]]]$data
+  tibble(start = map_dbl(chords, "time"),
+         end   = start + map_dbl(chords, "duration"),
+         chord = map_chr(chords, "value"))
+}
+
+# audio for one recording
+read_audio <- function(name) {
+  readWave(file.path(dir, "audio_mono-mic", paste0(name, "_mic.wav")))
+}
+
+
+#in case need this:
+name <- recordings$name[1]
+read_chords(name)
+```
+
+
+
+
+## Initial Feature Engineering
+
+For a chord recognition app, by far and away the most important feature is identify notes from the sounds.  This requires figuring out the strongest frequencies and mapping them to notes ("pitches").
+
+This is a bit of an oversimplification (using a system called "equal temperament"), but every note's frequency can be described by the expression 
+
+$$440 * 2^{n/12} $$
+where $n$ is an integer indicating how many piano keys above or below one particular piano key, whose frequency is 440.
+
+Thus, if we were interested in the following notes (which form an A major chord):
+
+![](piano2.png){width=25%}
+
+we would be interested in the frequencies:
+
+![](piano2b.png){width=25%}
+
+A naive definition of A major would be a sound containing all of (and only) the frequencies
+
+$$\{ 440 * 2^{0/12}, 440 * 2^{4/12}, 440 * 2^{7/12}\}$$
+
+There is one complication, however: the same musical note appears at several different frequencies.  A can appear at 110 Hz, 220 Hz, 440 Hz, 880 Hz, and so on. These are all different octaves of the same note.  (To illustrate, suppose someone near you starts to sing "Happy Birthday" uncomfortably higher or lower than you can sing.  You can still sing along with them, singing the same notes, just in a different "octave".) We don't want to treat these as five different musical notes. They are all A.
+
+The notes repeat every 12 piano keys.  That is, 12 notes up from an "A" on a piano, is another A.  Its frequency is $880 = 440 * 2^{12/12}$.  In general, if a given frequency $f$ corresponds to some particular note, then $\dots f/4, f/2, f, 2f, 4f, \dots$ are frequencies that all correspond to that same note.
+
+
+Thus, an A major chord is any chord with frequencies of the form
+
+$$\{ 440 * 2^{0/12} * 2^{p_1}, 440 * 2^{4/12} * 2^{p_2}, 440 * 2^{7/12} * 2^{p_2} \}$$ 
+
+and the $2^{p_i}$ are powers of 2.
+
+Moreover, we don't really want to hear other frequencies mixed in.  We will hear *some* (plucking a string produces overtones, which are other frequencies), but if any other frequencies are *prominently* audible, that means we hear a different (more complex) chord, with additional notes.  For example, an A7 chord is an A major chord with an additional note added in:
+
+![](piano4.png){width=25%}
+
+
+Thus, the most important feature engineering involves partitioning the spectrum into intervals, or "buckets", and combining the powers (that is, energy or volume) of the buckets that correspond to the same note.  For example:
+
+
+A $\approx 440*2^{0/12} \to [440*2^{-1/24},440*2^{1/24})$
+
+Bb $\approx 440*2^{1/12} \to [440*2^{1/24},440*2^{3/24})$
+
+B $\approx 440*2^{2/12} \to [440*2^{3/24},440*2^{5/24})$
+
+...
+
+A $\approx 440*2^{12/12} = 880*2^{0/12} \to [880*2^{-1/24},880*2^{1/24})$
+
+
+## Chords in the data set
+
+```{r, echo=FALSE}
+
+all_chords <- map_dfr(recordings$name, \(nm) {
+     read_chords(nm) |>
+         mutate(recording = nm)
+})
+table(all_chords["chord"])
+
+```
+
+
+There are four chords in this data set (each played in different keys).
+
+The four chords are major, minor, 7th, and half-diminished 7th.  Here is what these chords look like when played in A, on a piano:
+
+|:---:|:---:|
+| **A major** | **A minor** |
+| ![](piano2.png){width=25%} | ![](piano3.png){width=25%} |
+| **A7** | **A half-diminished 7** |
+| ![](piano4.png){width=25%} | ![](piano5.png){width=25%} |
+
+
+
+```{r, echo=FALSE, eval=FALSE}
+# used to build the synthetic waves but don't need to run this now
+
+duration <- 1.5
+sample_rate <- 44100
+
+t <- seq(0, duration, 1 / sample_rate)
+
+major <-  sin(2 * pi * 440 * t) +
+          sin(2 * pi * 440*2^(4/12) * t) +
+          sin(2 * pi * 440*2^(7/12) * t)
+
+minor <-  sin(2 * pi * 440 * t) +
+          sin(2 * pi * 440*2^(3/12) * t) +
+          sin(2 * pi * 440*2^(7/12) * t)
+
+major7 <- sin(2 * pi * 440 * t) +    #actually this isn't Amajor 7 it is A7 aka has the flat 7th
+          sin(2 * pi * 440*2^(4/12) * t) +
+          sin(2 * pi * 440*2^(7/12) * t) +
+          sin(2 * pi * 440*2^(10/12) * t)
+
+other_one <- sin(2 * pi * 440 * t) +
+          sin(2 * pi * 440*2^(3/12) * t) +
+          sin(2 * pi * 440*2^(6/12) * t) +
+          sin(2 * pi * 440*2^(10/12) * t)
+
+
+wav <- Wave(
+  left = as.integer(major * 10000), #just in case waves "aligned", (and they will; it is a synthetic chord ...  normal number 32767)  
+  samp.rate = sample_rate,
+  bit = 16
+)
+
+writeWave(wav, "Amaj.wav")
+
+wav <- Wave(
+  left = as.integer(minor * 10000), 
+  samp.rate = sample_rate,
+  bit = 16
+)
+
+writeWave(wav, "Amin.wav")
+
+wav <- Wave(
+  left = as.integer(major7 * 8000),  #4 notes, so even more "align"ment
+  samp.rate = sample_rate,
+  bit = 16
+)
+
+writeWave(wav, "A7.wav")
+
+wav <- Wave(
+  left = as.integer(other_one * 8000),  
+  samp.rate = sample_rate,
+  bit = 16
+)
+
+writeWave(wav, "Aother.wav")
+
+```
+
+Here is what the chords sound like.  (Synthetic, pure sine-wave versions of the chords.)
+
+
+[A major](Amaj.wav)
+
+[A minor](Amin.wav)
+
+[A7](A7.wav)
+
+[A half-diminished 7](Aother.wav)
+
+
+(I haven't managed to get the pdf to actually embed the sounds.  But the files are uploaded and are called Amaj.wav, Amin.wav, A7.wav, Aother.wav, respectively.)
+
+
+## Possible hurdles
+
+- The biggest hurdle for the dataset is separating the chords from the embellishments in the training data.  That is, the audio files are of guitar players "noodling around" melodically, instead of strumming the notes of a chord all at once in isolation.
+
+
+- The data didn't really have missing or impossible values that needed to be dealt with.
+
+
+- The lowest note in a chord isn't necessarily the root.  For example, here are two ways of playing an A major:
+
+
+| **Root position** | **First inversion** |
+|:---:|:---:|
+| ![](piano2.png){width=25%} | ![](piano6.png){width=25%} |
+
+- There are many pairs of chords which share overlapping notes.  For example, there are three overlapping notes between A major and A7 (three notes overlap), and three overlapping notes between C minor and A diminished 7.  There are two overlapping notes between A minor and C major.
+
+- The lowest notes on a guitar are not far apart in Hz.  The lowest two guitar notes are a low E and a low F that are 82.4 Hz vs 87.3 Hz.  Discretized Fourier "buckets" might struggles there.  For that matter, E might not always be the lowest note.  Some songs are played in "drop D" tuning, where the bottom string is loosened to be able to play just a little bit lower.
+
+- Speaking of tuning: an instrument can be out of tune, but the instrument is "in tune" with itself.  For example, every string might be tightened just a little too much.  The strings all sound good together, but every note might be played with a frequency that is 3% too large.  This might not be quite enough to change the key, but enough that not all frequencies match what is expected.  This is unlikely to be a problem with the professionals recorded for this data set.  But it would be worth keeping in mind when making an app for a kid using a practice app.
+
+- Some notes have multiple names.  An Eb ("E flat") is also a D# ("D sharp").  For example, the very first file in the dataset is in the key of Eb (according to the file name), but the first chord listed is "D# maj".  All the chords in all of the jams files used "#" instead of "b".  I (eventually) changed them all to "b", since "#" is also the R character for comments. 
+
+
+
+## Spectograms
+
+Here is the spectogram for the first accompaniment file in the dataset.
+
+```{r, echo=FALSE}
+
+wav <- read_audio(name)
+
+wav_down <- downsample(
+  wav,
+  samp.rate = 11025
+)
+
+par(mar = c(3, 3, 2, 1))
+
+spectro(
+  wav_down,
+  f = 11025,
+  wl = 2048,
+  wn = "hanning",
+  ovlp = 75,
+  plot = TRUE
+)
+
+```
+
+Obviously, we are uninterested in the very high frequencies, especially those beyond what we can hear.  But, thinking ahead to building an app, what would be a reasonable cutoff?  This spectogram doesn't get "interesting" until down around 600 Hz.  But the highest fret on the highest string of a (regular) guitar (in regular tuning) is E6 at 1,318.5 Hz. Here are the spectograms for the first file, with cutoffs at 1300 Hz and then 600 Hz:
+
+```{r, echo=FALSE}
+
+spectro(
+  wav_down,
+  f = 11025,
+  wl = 4096,
+  wn = "hanning",
+  ovlp = 90,
+  flim = c(0, 1.3),
+  scale = TRUE
+)
+
+
+spectro(
+  wav_down,
+  f = 11025,
+  wl = 4096,
+  wn = "hanning",
+  ovlp = 90,
+  flim = c(0, .6),
+  scale = TRUE
+)
+
+```
+
+From the .jams file, we know the first chord of the song is a D# (aka an Eb), and that it lasts about 7 seconds.  
+
+```{r, echo=FALSE}
+read_chords(name)
+```
+
+For an Eb chord, we expect to hear Eb (with frequencies such as 156, 311, 622), G (196, 392, 784), and Bb (116, 233, 466).
+
+Here is the spectogram for the first 7 seconds, with the expected chord frequencies overlaid on top.
+
+
+```{r,echo=FALSE}
+
+wav <- read_audio(name)
+
+# Extract first chord (7seconds)
+wav_chord1 <- extractWave(
+  wav,
+  from = 0,
+  to = 7,
+  xunit = "time"
+)
+
+
+# Plot spectrogram
+spectro(
+  wav_chord1,
+  f = wav_chord1@samp.rate,
+  wl = 4096,
+  wn = "hanning",
+  ovlp = 90,
+  flim = c(0, 1),
+  scale = TRUE,
+  grid = FALSE
+)
+# Eb: thick solid lines
+abline(h = c(156, 311, 622) / 1000,
+       col = "black", lty = 1, lwd = 3)
+
+# G: dashed lines
+abline(h = c(196, 392, 784) / 1000,
+       col = "black", lty = 2, lwd = 1.5)
+
+# Bb: dotted lines
+abline(h = c(116, 233, 466) / 1000,
+       col = "black", lty = 3, lwd = 1.5)
+
+legend(
+  "topright",
+  legend = c("Eb", "G", "Bb"),
+  col = "black",
+  lty = c(1,2,3),
+  lwd = c(3,1.5,1.5),
+  bty = "n"
+)
+
+
+```
+
+The performers aren't playing pure isolated chords.  They are playing melodic lines inspired by those chords.  But if they were playing a pure chord, I would have expected to see the following.  For each line type, I expect to see at least one of the lines very "lit up."  That is, the performer doesn't have to play *every* G on their guitar, but they need to play at least one G for the chord to be an Eb.  Secondly, I would expect not to see any strong colors that are off the indicated lines.  These are frequencies that are not in an Eb major chord.  (If you add extra notes to a chord, it becomes a different chord.)
+
+Instead, we see notes other than those corresponding to the overlaid lines.  In particular, consider the middle solid line.  There are quite a few sounds that are just below that sound.  In other words, the guitarist was playing a note a little lower than an Eb.  We'll see in a future graph that several Ds (the note just below an Eb) was played in this clip.
+
+We can then examine the spectogram corresponding with the part of the song where the second chord is played.  The second chord is a G# (or Ab) major chord.  The notes and frequencies we would expect to see are:  Ab (104, 208, 415), C 131, 262, 523) and Eb (156, 311, 622).  Here is the spectogram for the second chord portion of the song, along with overlaid lines indicating expected frequencies:
+
+
+```{r, echo=FALSE}
+
+# Second chord
+wav_chord2 <- extractWave(
+  wav,
+  from = 7.44,
+  to = 11.2,
+  xunit = "time"
+)
+
+
+spectro(
+  wav_chord2,
+  f = wav_chord2@samp.rate,
+  wl = 4096,
+  wn = "hanning",
+  ovlp = 90,
+  flim = c(0, 1),
+  scale = TRUE,
+  grid = FALSE,
+  axisX = FALSE # turn off so can see the custom axis
+)
+
+
+# Custom x-axis: original recording time
+ticks <- seq(0, 3.6, by = 0.5)
+
+axis(
+  side = 1,
+  at = ticks,
+  labels = round(ticks + 7.44, 2)
+)
+
+
+# Ab: thick solid lines
+abline(h = c(104, 208, 415, 831) / 1000,
+       col = "black", lty = 1, lwd = 3)
+
+# C: dashed lines
+abline(h = c(131, 262, 523) / 1000,
+       col = "black", lty = 2, lwd = 1.5)
+
+# Eb: dotted lines
+abline(h = c(156, 311, 622) / 1000,
+       col = "black", lty = 3, lwd = 1.5)
+
+legend(
+  "topright",
+  legend = c("Ab", "C", "Eb"),
+  col = "black",
+  lty = c(1,2,3),
+  lwd = c(3,1.5,1.5),
+  bty = "n"
+)
+
+```
+
+
+I want to point out the following in this picture.  We see the sound contains a lot of Ab.  (Look at the two lowest thick lines.  They overlay a lot of power of the spectrum.)  We see only a little of the Eb.  It occurs in the second half of the graph.  You can see the middle dotted line does line up with some of the sound.  We see even less of the C.  About 2/3 through the clip, the highest dash line has a little of the C appear.  But, in the first half of the sound clip, there is a prominent frequency that is not in the chord at all.  We'll see in a bit  that this is an F.  
+
+Next, we examine the spectogram for the third (distinct) chord of the song. It is a Bb major chord, so we expect the following notes and frequencies: Bb (116, 233, 466), D (147, 294, 587), and F (175, 349, 698).
+
+
+```{r,echo=FALSE}
+
+# Third chord
+wav_chord3 <- extractWave(
+  wav,
+  from = 14.9,
+  to = 16.7,
+  xunit = "time"
+)
+
+spectro(
+  wav_chord3,
+  f = wav_chord3@samp.rate,
+  wl = 4096,
+  wn = "hanning",
+  ovlp = 90,
+  flim = c(0, 1),
+  scale = TRUE,
+  grid = FALSE,
+  axisX=FALSE
+)
+
+# Custom x-axis: original recording time
+ticks <- seq(0, 1.8, by = 0.5)
+
+axis(
+  side = 1,
+  at = ticks,
+  labels = round(ticks + 14.9, 2)
+)
+
+# Bb: thick solid lines
+abline(h = c(116, 233, 466) / 1000,
+       col = "black", lty = 1, lwd = 3)
+
+# D: dashed lines
+abline(h = c(147, 294, 587) / 1000,
+       col = "black", lty = 2, lwd = 1.5)
+
+# F: dotted lines
+abline(h = c(175, 349, 698) / 1000,
+       col = "black", lty = 3, lwd = 1.5)
+
+legend(
+  "topright",
+  legend = c("Bb", "D", "F"),
+  col = "black",
+  lty = c(1,2,3),
+  lwd = c(3,1.5,1.5),
+  bty = "n"
+)
+
+```
+
+
+We do see a lot of Bb in this sound clip.  The D and F are represented, but not until the second half of the sound clip.  I would imagine a model would struggle to identify the chord in the first several frames of the clip, but would do well in the last several frames of the clip.
+
+```{r,echo=FALSE}
+
+make_frame_table <- function(name, dt = 0.1) {
+  chords <- read_chords(name) |>
+    arrange(start) |>
+    filter(end > start)
+
+  if (nrow(chords) == 0) {
+    return(tibble())
+  }
+
+  t0 <- chords$start[1]
+  t_max <- max(chords$end)
+  times <- round(seq(from = t0, to = t_max - 1e-9, by = dt), 4)
+
+  idx <- findInterval(times, chords$start, rightmost.closed = FALSE)
+  valid <- idx > 0 & idx <= nrow(chords) & times < chords$end[pmax(idx, 1L)]
+
+  tibble(
+    recording = name,
+    frame_idx = seq_along(times)[valid],
+    t = times[valid],
+    chord = chords$chord[idx[valid]]
+  ) |>
+    separate_wider_delim(
+      chord,
+      delim = ":",
+      names = c("root", "quality"),
+      too_few = "align_start",
+      cols_remove = FALSE
+    )
+}
+
+frame_table <- recordings |>
+  mutate(frames = map(name, make_frame_table, dt = 0.1)) |>
+  unnest(frames) |>
+  select(recording, player, style, piece, tempo, key, frame_idx, t, chord, root, quality)
+
+
+#AAAH sharps are a pain!  COMMENT SYMBOL!!!
+
+sharp_to_flat <- c(
+  "A#" = "Bb",
+  "C#" = "Db",
+  "D#" = "Eb",
+  "F#" = "Gb",
+  "G#" = "Ab"
+)
+
+replace_sharps_with_flats <- function(x) {
+  str_replace_all(x, sharp_to_flat)
+}
+
+frame_table_flat <- frame_table |>
+  mutate(
+    root  = replace_sharps_with_flats(root),
+    chord = replace_sharps_with_flats(chord),
+    key = replace_sharps_with_flats(key)
+  )
+
+
+# check if all caught
+#frame_table_flat |>
+#  filter(str_detect(chord, "#") | str_detect(root, "#") | str_detect(key, "#")) |>
+#  count(chord, root, key)
+
+frame_table <- frame_table_flat
+
+```
+
+
+```{r,echo=FALSE}
+
+# Pitch classes 0..11 starting at A (0 -> A, 1 -> A#, ..., 11 -> G#)
+pitch_names <- c("A", "Bb", "B", "C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab")
+
+
+build_chroma_map <- function(sr = 11025, n_fft = 8192, f_min = 75, f_max = 2000) {
+  freqs <- seq(0, sr / 2, length.out = floor(n_fft / 2) + 1L)
+  in_range <- freqs >= f_min & freqs <= f_max
+
+  semi <- round(12 * log2(freqs[in_range] / 440))
+  pc_idx <- ((semi %% 12L) + 12L) %% 12L + 1L
+
+  tibble(
+    bin_idx = which(in_range),
+    freq = freqs[in_range],
+    pc_idx = pc_idx,
+    pitch = pitch_names[pc_idx]
+  )
+}
+```
+
+
+```{r,echo=FALSE}
+
+#PURE BLACK MAGIC
+
+#( getting a set of features)
+
+
+# Strictly causal backward rolling mean of width k (using current frame + k - 1 prior frames)
+causal_roll_mean <- function(x, k = 5L) {
+  n <- length(x)
+  if (n == 0L) return(numeric(0))
+  cs <- c(0, cumsum(x))
+  idx_prev <- pmax(0L, seq_len(n) - k)
+  (cs[seq_len(n) + 1L] - cs[idx_prev + 1L]) / (seq_len(n) - idx_prev)
+}
+
+
+# downsample to 11025 (why is this a common number / thing to do???)
+# grab the left channel
+# normalize volume
+# hmmm... on the one hand, puts quiet and loud on equal footing; on the other hand... there were "volume" / silence problems
+
+compute_recording_features <- function(rec_name, rec_frames, win_sec = 0.4, sr_target = 11025, n_fft = 8192) {
+  wav <- read_audio(rec_name)
+  if (wav@samp.rate != sr_target) {
+    wav <- downsample(wav, samp.rate = sr_target)
+  }
+
+  sig <- as.numeric(wav@left)
+  # Normalize amplitude per recording so overall loudness doesn't blow up scales
+  rms_val <- sqrt(mean(sig^2))
+  if (!is.na(rms_val) && rms_val > 0) {
+    sig <- sig / rms_val
+  }
+
+  n_samp <- length(sig)
+  win_samp <- max(16L, round(win_sec * sr_target))
+  if (n_fft < win_samp) {
+    stop("n_fft must be at least win_samp (", win_samp, ").")
+  }
+
+  hann_w <- 0.5 - 0.5 * cos(2 * pi * seq(0, win_samp - 1L) / win_samp)
+  cmap <- build_chroma_map(sr = sr_target, n_fft = n_fft)
+  half_fft <- floor(n_fft / 2) + 1L
+
+  # Compute 12-bin chroma proportions + total power strictly up to each timestamp t
+  frame_feats <- map_dfr(seq_len(nrow(rec_frames)), function(i) {
+    t_now <- rec_frames$t[i]
+    end_idx <- min(n_samp, max(1L, as.integer(floor(t_now * sr_target))))
+    start_idx <- max(1L, end_idx - win_samp + 1L)
+
+    seg <- sig[start_idx:end_idx]
+    if (length(seg) < win_samp) {
+      # Left-pad with zeros so early frames never look into the future
+      seg <- c(rep(0, win_samp - length(seg)), seg)
+    }
+
+    seg_win <- seg * hann_w
+    if (length(seg_win) < n_fft) {
+      # Zero-pad to n_fft so FFT bin frequencies match build_chroma_map()
+      seg_win <- c(seg_win, rep(0, n_fft - length(seg_win)))
+    }
+
+    spec <- abs(fft(seg_win))[seq_len(half_fft)]
+    power <- spec^2
+
+    bin_pow <- power[cmap$bin_idx]
+    pc_pow <- tapply(bin_pow, factor(cmap$pc_idx, levels = 1:12), sum, default = 0)
+    pc_pow <- as.numeric(pc_pow)
+    tot_pow <- sum(pc_pow)
+
+    props <- if (tot_pow > 0) pc_pow / tot_pow else rep(1 / 12, 12)
+    names(props) <- paste0("chroma_", pitch_names)
+
+    as_tibble_row(c(
+      list(frame_idx = rec_frames$frame_idx[i], t = t_now, total_power = tot_pow),
+      as.list(props)
+    ))
+  })
+
+  # Add strictly causal lags and backward rolling means within this recording only
+  rec_frames |>
+    left_join(frame_feats, by = c("frame_idx", "t")) |>
+    arrange(frame_idx) |>
+    mutate(
+      log_power = log1p(total_power),
+      power_lag1 = lag(log_power, n = 1L, default = first(log_power)),
+      power_delta1 = log_power - power_lag1,
+      across(
+        starts_with("chroma_"),
+        list(
+          lag1 = ~lag(.x, n = 1L, default = first(.x)),
+          roll5 = ~causal_roll_mean(.x, k = 5L)
+        ),
+        .names = "{.col}_{.fn}"
+      )
+    )
+}
+
+
+```
+
+
+```{r,echo=FALSE}
+one_rec <- recordings$name[1]
+one_frames <- make_frame_table(one_rec, dt = 0.1)
+one_feat <- compute_recording_features(one_rec, one_frames, win_sec = 0.4)
+
+#glimpse(one_feat)
+
+```
+
+
+```{r, echo=FALSE}
+
+chords_one <- read_chords(name)
+raw_chroma_cols <- paste0("chroma_", pitch_names)
+
+chroma_long <- one_feat |>
+  select(t, chord, all_of(raw_chroma_cols)) |>
+  pivot_longer(
+    cols = all_of(raw_chroma_cols),
+    names_to = "chroma_col",
+    values_to = "proportion"
+  ) |>
+  mutate(
+    pitch = factor(sub("^chroma_", "", chroma_col), levels = pitch_names)
+  )
+
+chord_switches <- chords_one |>
+  filter(row_number() > 1L) |>
+  pull(start)
+
+ggplot() +
+  geom_rect(
+    data = chords_one,
+    aes(xmin = start, xmax = end, ymin = -Inf, ymax = Inf, fill = chord),
+    alpha = 0.14,
+    inherit.aes = FALSE
+  ) +
+  geom_line(
+    data = chroma_long,
+    aes(x = t, y = proportion, color = pitch),
+    linewidth = 0.65
+  ) +
+  geom_vline(
+    data = tibble(x = chord_switches),
+    aes(xintercept = x),
+    color = "gray35",
+    linetype = "dashed",
+    linewidth = 0.35,
+    inherit.aes = FALSE
+  ) +
+  facet_wrap(~ pitch, ncol = 3, scales = "fixed") +
+  labs(
+    title = "Pitch-Class Proportions Over Time",
+    subtitle = paste0("Recording: ", name),
+    x = "Time (seconds)",
+    y = "Chroma Proportion",
+    fill = "Annotated Chord"
+  ) +
+  guides(color = "none") +
+  theme_minimal(base_size = 11) +
+  theme(
+    panel.grid.minor = element_blank(),
+    legend.position = "bottom"
+  )
+
+```
+
+
+This plot (and the spectograms) were most important to me in terms of exploratory analysis.
+
+To connect this to the spectograms from before: We examined the spectograms corresponding to the first green window, the first blue window, and the pink window.
+
+
+To connect the ideas, look at the first blue window.  We can see a large amount of Ab.  We see a small spike of C and Eb.  And we also see a pretty prominent F.  This exactly corresponds to what we saw in the spectogram.  Or consider the pink window.  We saw a lot of Bb, which we can again see here.  We also saw F, but not till the second half of the clip.  We did see some D in the spectogram, although here it is not as prominent as I would have expected.  Finally, look at the first green window.  We see a lot of Eb, G, and B.  This is expected, as those are in the chord.  We also see a lot of D.  That corresponds to the blips in the spectogram that were just a bit lower than the overlaid Eb line.
+
+
+More importantly for making modeling choices...
+
+Consider again the first green window (and the spectogram of the first chord).  The Eb is played first.  Then the Bb is played.  Then the G and D are played together. But the three notes of the chord (Eb, G, Bb) aren't really played altogether at once. Moreover, the model won't know where the chord changes happen.  They are marked by vertical dashed lines here, but the model won't know that.
+
+
+# Problem (Re)Considerations
+
+For a chord recognition app, we might want to have a dataset in which chords are played altogether (all the notes strummed at the same time), without any extra "noodling" notes.
+
+On the other hand, this dataset seems like it would be good for building a transcription app.  Given the audio, figure out the chords (and the time stamps for the chord changes) that inspired what was being played.
+
+In the case of a transcription app, I would expect all information to be available at the time of prediction.  That is, instead of a kid playing a sound, and the sound coming in real-time, I would expect the usefulness in a transcription app to be that you give  the model the entire sound clip, and it outputs the chords.  (There are, for example, apps where people contribute crowd-sourced chord changes to popular songs.)
+
+For the purposes of modeling, this changes both what is known at time of prediction, as well as what should be held out as a testing set.
+
+For a chord recognition app, I would want to be aware of "what is known at time t" (and not use future data points in prediction), while for a chord transcription app, I would include the whole file at once.  For a chord recognition app, I would hold out one player as the test set.  For a transcription app, I would hold out several songs as the test set.
+
+For the purposes of this project, here's what I tried.
+
+- I kept out one player as the test set.
+
+- I assumed the data was coming in in real-time, so prediction could use lagged values but not future values.  (This seemed more in the spirit of the class.)
+
+- There were 12 main predictors: at each small window of time, what proportion of the sound was an A? A Bb? A B?  (Technically this could have been 11 predictors, since they sum to 1.)
+
+- Additional predictors included lags and rolling average.  These were added later, after trying to improve the basic model.
+
+# Modeling
+
+## Baseline Comparison
+
+Major chords tend to be the most common.  Root chords tend to be the most common.  That is, if a song is in the key of E, its root is E, and that will likely be pretty common.  Thus, my (dumbest) baseline model is to take the key of the song (given in the file name) and guess that every chord at all times is the major.
+
+
+```{r, echo=FALSE}
+
+# Split frame_table by recording so each recording has its own rec_frames slice
+rec_groups <- frame_table |>
+  group_by(recording) |>
+  group_split()
+
+all_features_df <- map_dfr(rec_groups, function(rec_frames) {
+  rec_name <- rec_frames$recording[1]
+  compute_recording_features(
+    rec_name = rec_name,
+    rec_frames = rec_frames,
+    win_sec = 0.4,
+    sr_target = 11025,
+    n_fft = 8192
+  )
+})
+
+
+### fix the sharps
+
+all_features_df <- all_features_df |>
+  mutate(
+    root  = replace_sharps_with_flats(root),
+    chord = replace_sharps_with_flats(chord),
+    key   = replace_sharps_with_flats(key)
+  )
+
+# Filter to rows with valid chord labels and hold out player 05
+dumb_eval <- all_features_df |>
+  filter(!is.na(chord), chord != "", !is.na(key), key != "") |>
+  filter(player == "05") |>
+  mutate(
+    pred_chord = paste0(key, ":maj"),
+    true_chord = chord,
+    pred_root  = sub(":.*$", "", pred_chord),
+    true_root  = sub(":.*$", "", true_chord)
+  )
+
+key_major_exact_acc <- mean(dumb_eval$pred_chord == dumb_eval$true_chord, na.rm = TRUE)
+key_major_root_acc  <- mean(dumb_eval$pred_root  == dumb_eval$true_root,  na.rm = TRUE)
+
+cat(sprintf("Super-Dumb Key-Major Exact Chord Accuracy (player 05): %.3f\n", key_major_exact_acc))
+cat(sprintf("Super-Dumb Key-Major Root-Only Accuracy (player 05):  %.3f\n", key_major_root_acc))
+```
+
+On the one hand, we don't expect such a "dumb" model to do well.  On the other hand, there are 4 chords times 12 keys is 48 possible combinations. That said, we are cheating a little.  We are using information from the file name, which might not really be fair, as it isn't part of the audio itself.
+
+
+## Basic model
+
+We next use a random forest model.  The inputs are ONLY the proportion of each note in a given frame.  That is there are no time-based elements (no lag).  We expect this model to do badly.  As we have already seen , unless all notes of a chord (and not other) are played at once, there isn't much "context" for the chords.
+
+The model used 300 trees.  At each split, the algorithm selects 3 of the 12 predictors as candidates for splitting.
+
+
+```{r, echo=FALSE}
+
+raw_chroma_cols <- paste0("chroma_", pitch_names)
+
+# Prepare modeling table with strictly the 12 raw chroma proportions as predictors
+prep_chroma_data <- function(df) {
+  df |>
+    filter(!is.na(chord), chord != "") |>
+    select(recording, player, t, root, quality, chord, all_of(raw_chroma_cols)) |>
+    drop_na(all_of(raw_chroma_cols)) |>
+    mutate(
+      chord = factor(chord),
+      root = factor(root)
+    )
+}
+
+model_df <- prep_chroma_data(all_features_df)
+
+# Hold out player 05 completely for testing 
+train_df <- model_df |> filter(player != "05")
+test_df  <- model_df |> filter(player == "05")
+
+# Align factor levels in test_df to training chords so predict() never hits unseen levels
+test_df <- test_df |>
+  mutate(chord = factor(chord, levels = levels(train_df$chord)))
+
+
+```
+
+
+```{r, echo=FALSE}
+
+set.seed(42)
+
+rf_chroma_only <- ranger(
+  formula = chord ~ .,
+  data = select(train_df, chord, all_of(raw_chroma_cols)),
+  num.trees = 300,
+  importance = "impurity",
+  num.threads = parallel::detectCores() - 1L
+)
+
+#print(rf_chroma_only)
+
+
+```
+
+
+
+```{r, echo=FALSE}
+
+pred_obj <- predict(rf_chroma_only, data = test_df)
+pred_chord <- as.character(pred_obj$predictions)
+true_chord <- as.character(test_df$chord)
+
+# 1. Exact chord accuracy (root + quality)
+exact_acc <- mean(pred_chord == true_chord, na.rm = TRUE)
+
+# 2. Root-only accuracy (extracts text before ":" if chords are formatted like "D#:maj")
+pred_root <- sub(":.*$", "", pred_chord)
+true_root <- sub(":.*$", "", true_chord)
+root_acc <- mean(pred_root == true_root, na.rm = TRUE)
+
+cat(sprintf("Held-out player 05 Exact Chord Accuracy: %.3f\n", exact_acc))
+cat(sprintf("Held-out player 05 Root-Only Accuracy:  %.3f\n", root_acc))
+
+# 3. Confusion matrix for exact chords
+conf_mat <- table(True = true_chord, Predicted = pred_chord)
+print(conf_mat)
+
+```
+
+This is pretty good!  I mean, not market-ready, but 50.8% accuracy when there are 48 combinations of chords is better than I expected.
+
+Technically, I did examine the confusion matrix and dig into the errors (in the test set) before building the next model.  The errors are instructive.
+
+
+## A closer look at the mistakes
+
+First, we color-code the confusion matrix by the number of overlapping notes they have in common.  For example, A minor is A, C, E.  C major is C, E, G.  Those two chords overlap by 2 notes.  C7 is C, E, G, Bb.  It overlaps with C major by 3 notes.  Here is 
+
+
+```{r, echo=FALSE}
+
+# 1. Pitch-class order on flat spelling standard (0..11)
+pitch_classes <- c("C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B")
+
+# Intervals (semitones above root) for common chord qualities
+# Adjust/add qualities if your dataset has additional suffixes
+quality_intervals <- list(
+  maj    = c(0, 4, 7),
+  min    = c(0, 3, 7),
+  dim    = c(0, 3, 6),
+  aug    = c(0, 4, 8),
+  sus2   = c(0, 2, 7),
+  sus4   = c(0, 5, 7),
+  "7"    = c(0, 4, 7, 10),
+  maj7   = c(0, 4, 7, 11),
+  min7   = c(0, 3, 7, 10),
+  hdim7  = c(0, 3, 6, 10),
+  dim7   = c(0, 3, 6, 9)
+)
+
+chord_to_pcs <- function(chord_str) {
+  # Expected format like "A:maj", "Bb:min", "Ab:hdim7", or "N" / none
+  if (is.na(chord_str) || chord_str %in% c("", "N", "none")) return(character(0))
+  parts <- str_split_fixed(chord_str, ":", 2)
+  root <- parts[1, 1]
+  qual <- if (nzchar(parts[1, 2])) parts[1, 2] else "maj"
+
+  root_idx <- match(root, pitch_classes)
+  intervals <- quality_intervals[[qual]]
+  if (is.na(root_idx) || is.null(intervals)) return(character(0))
+
+  pc_indices <- ((root_idx - 1L + intervals) %% 12L) + 1L
+  pitch_classes[pc_indices]
+}
+
+shared_note_count <- function(c1, c2) {
+  length(intersect(chord_to_pcs(c1), chord_to_pcs(c2)))
+}
+
+# 2. Convert a matrix `cm_mat` (rows = True, cols = Pred) into long format
+cm_df <- as.data.frame(as.table(conf_mat), stringsAsFactors = FALSE) |>
+  rename(true_chord = 1, pred_chord = 2, n = Freq)
+
+cm_scored <- cm_df |>
+  rowwise() |>
+  mutate(
+    shared_notes = shared_note_count(true_chord, pred_chord),
+    overlap_tier = factor(
+      case_when(
+        true_chord == pred_chord ~ "Exact match",
+        shared_notes == 0        ~ "0 notes in common",
+        shared_notes == 1        ~ "1 note in common",
+        shared_notes == 2        ~ "2 notes in common",
+        shared_notes >= 3        ~ "3+ notes in common"
+      ),
+      levels = c(
+        "0 notes in common",
+        "1 note in common",
+        "2 notes in common",
+        "3+ notes in common",
+        "Exact match"
+      )
+    )
+  ) |>
+  ungroup()
+
+# 3. Plot matrix colored by shared-note tier, with count labels inside cells
+ggplot(cm_scored, aes(x = pred_chord, y = true_chord, fill = overlap_tier)) +
+  geom_tile(color = "white", linewidth = 0.4) +
+  geom_text(aes(label = ifelse(n > 0, n, "")), size = 3) +
+  scale_fill_manual(
+    values = c(
+      "0 notes in common"  = "#e6eef8",
+      "1 note in common"   = "#fff3cd",
+      "2 notes in common"  = "#fdbe85",
+      "3+ notes in common" = "#a1d99b",
+      "Exact match"        = "#31a354"
+    ),
+    drop = FALSE
+  ) +
+  labs(
+    title = "Chord Confusion Matrix Colored by Shared Notes",
+    x = "Predicted Chord",
+    y = "True Chord",
+    fill = "Harmonic Overlap"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+```
+
+
+- Major was somewhat frequently confused with minor.  A major is A C# E.  A minor is A C E.  If the C or C# is played quietly, these can be confused.  Orange blocks near the diagonal were confusions between major and minor.
+
+- Major confused with its natural minor.  The true chord was G minor, but Bb major was predicted 33 times.  (The reverse mistake was made 7 times.)  G minor and Bb major are very musically related. The chords share 2 notes in common, but more than that, their underlying scales have 7 out of 7 notes in common.  Songs often switch back and forth between major and the related minor.  (Slide's chorus is in Ab major; its verses are in the related F minor.)
+
+- Major was confused with the 7 chord somewhat frequently.  We expected this from the beginning, since the major chord is a subset of the 7 chord.  Light green boxes near the diagonal are cases of this happening.
+
+- A true chord of D major was confused with a predicted chord of E major 95 times!  This is pretty surprising.  If I really reach, I can explain this one away as follows.  The two chords have no notes in common.  But their underlying scales have 5 out of 7 notes in common.  It is possible that the guitarist was noodling around on the 5 notes that their scales have in common.  This observation motivates the next coloring of the confusion matrix.
+
+- A true chord of D major was confused with a predicted chord of Ab major 34 times.  This is utterly baffling to me.  The chords have no notes in common.  The underlying scales have 2 notes in common, which is the smallest amount you can possibly have (7 notes in a scale; 12 notes to pick from; pigeonhole principle).  A similarly baffling confusion matrix entry is 30 C major chords were predicted to be B major chords.
+
+
+We recolor the confusion matrix by how close the underlying scales are:
+
+
+```{r, echo=FALSE}
+
+pitch_classes <- c("C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B")
+
+scale_intervals <- list(
+  maj   = c(0, 2, 4, 5, 7, 9, 11), # Ionian
+  maj7  = c(0, 2, 4, 5, 7, 9, 11),
+  min   = c(0, 2, 3, 5, 7, 8, 10), # Aeolian (natural minor)
+  min7  = c(0, 2, 3, 5, 7, 8, 10),
+  "7"   = c(0, 2, 4, 5, 7, 9, 10), # Mixolydian
+  hdim7 = c(0, 1, 3, 5, 6, 8, 10)  # Locrian
+)
+
+chord_to_scale_pcs <- function(chord_str) {
+  if (is.na(chord_str) || chord_str %in% c("", "N", "none")) return(NULL)
+  parts <- str_split_fixed(chord_str, ":", 2)
+  root <- parts[1, 1]
+  qual <- if (nzchar(parts[1, 2])) parts[1, 2] else "maj"
+
+  root_idx <- match(root, pitch_classes)
+  ints <- scale_intervals[[qual]]
+  if (is.na(root_idx) || is.null(ints)) return(NULL)
+
+  pitch_classes[((root_idx - 1L + ints) %% 12L) + 1L]
+}
+
+scale_distance <- function(c1, c2) {
+  s1 <- chord_to_scale_pcs(c1)
+  s2 <- chord_to_scale_pcs(c2)
+  if (is.null(s1) || is.null(s2)) return(NA_integer_)
+  7L - length(intersect(s1, s2))
+}
+
+cm_scale <- as.data.frame(as.table(conf_mat), stringsAsFactors = FALSE) |>
+  rename(true_chord = 1, pred_chord = 2, n = Freq) |>
+  rowwise() |>
+  mutate(
+    sc_dist = scale_distance(true_chord, pred_chord),
+    dist_tier = factor(
+      case_when(
+        true_chord == pred_chord ~ "Exact chord",
+        is.na(sc_dist)           ~ "Dim / Non-diatonic",
+        sc_dist == 0             ~ "0 (Same scale)",
+        sc_dist == 1             ~ "1 (1 note off)",
+        sc_dist <= 3             ~ "2-3 (Moderate)",
+        TRUE                     ~ "4+ (Distant)"
+      ),
+      levels = c(
+        "Exact chord",
+        "0 (Same scale)",
+        "1 (1 note off)",
+        "2-3 (Moderate)",
+        "4+ (Distant)",
+        "Dim / Non-diatonic"
+      )
+    )
+  ) |>
+  ungroup()
+
+ggplot(cm_scale, aes(x = pred_chord, y = true_chord, fill = dist_tier)) +
+  geom_tile(color = "white", linewidth = 0.4) +
+  geom_text(aes(label = ifelse(n > 0, n, "")), size = 3) +
+  scale_fill_manual(
+    values = c(
+      "Exact chord"        = "#2b8cbe",
+      "0 (Same scale)"     = "#a6bddb",
+      "1 (1 note off)"     = "#ece2f0",
+      "2-3 (Moderate)"     = "#fee8c8",
+      "4+ (Distant)"       = "#fdbb84",
+      "Dim / Non-diatonic" = "#e0e0e0"
+    ),
+    drop = FALSE
+  ) +
+  labs(
+    title = "Chord Confusion Matrix Colored by Parent-Scale Distance",
+    x = "Predicted Chord",
+    y = "True Chord",
+    fill = "Scale Distance"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+
+I hypothesized that perhaps a guitar was out of tune.  For example, the guitarist was playing C, but was out of tune and was playing a bit too low, and it was analyzed as a B.  Or the guitarist meant to play D, but was playing a bit too low and played a Db, which is at least somewhat related to Ab major.
+
+This hypothesis was wrong.  The song with the most errors, where the errors had a "scale distance" of 4 or more, was "05_Funk1_114-Ab_comp".  If you listen to the song, you can hear just how much of the song is silence.  The model contained no lag variables, and struggled with pure silence.
+
+
+```{r, echo= FALSE}
+
+# 1. Cell-level summary of every non-empty "4+ (Distant)" pair in your confusion matrix
+distant_cells_df <- cm_scale |>
+  filter(dist_tier == "4+ (Distant)", n > 0) |>
+  arrange(desc(n), true_chord, pred_chord) |>
+  mutate(
+    pct_of_distant = 100 * n / sum(n)
+  )
+
+
+#print(distant_cells_df, n = 50)
+
+# Build frame-level diagnostic table from your test/eval predictions
+diag_df <- test_df |>
+  mutate(
+    true_chord = as.character(true_chord),
+    pred_chord = as.character(pred_chord),
+    is_error   = true_chord != pred_chord
+  ) |>
+  filter(!is.na(true_chord), !is.na(pred_chord))
+
+# 2. Frame-level rows that fall into any "4+ (Distant)" confusion cell
+distant_frames_df <- diag_df |>
+  inner_join(
+    distant_cells_df |> select(true_chord, pred_chord, sc_dist),
+    by = c("true_chord", "pred_chord")
+  )
+
+# 3. Song-by-song concentration of distant errors
+distant_by_song <- distant_frames_df |>
+  count(player, recording, name = "distant_errors", sort = TRUE) |>
+  mutate(
+    pct_of_all_distant = 100 * distant_errors / sum(distant_errors)
+  )
+
+print(distant_by_song, n = 25)
+
+# 4. Breakdown by song AND specific (true_chord -> pred_chord) pair
+distant_by_song_pair <- distant_frames_df |>
+  count(player, recording, true_chord, pred_chord, sc_dist, sort = TRUE)
+
+print(distant_by_song_pair, n = 30)
+```
+
+
+## Slightly Better Model
+
+We now include some lag in the model.  A medium-speed song is 120 beats per minute, which means 1 beat per .5 seconds, which corresponds to 5 frames.  Thus, including a predictor of lag5 is roughly (depending on the speed of the song) one beat earlier.  Most songs have 4 beats to a measure, so lag20 is about one measure earlier.  However, to mitigate the effects of silence, we want a rolling average instead of an isolated lag.  Moreover, each added predictor actually adds 12 new predictors (one for each note.)
+
+The next model does not include the original "snapshot in time" predictors.  It instead includes roll5 and roll20 (the rolling averages) for each of the 12 notes.
+
+That said, this is explicitly designing around the testing errors from Player 5.
+
+```{r, echo=FALSE}
+
+add_multi_scale_chroma <- function(df) {
+  chroma_raw_cols <- paste0("chroma_", pitch_classes)
+
+  df |>
+    group_by(recording) |>
+    arrange(frame_idx, .by_group = TRUE) |>
+    mutate(
+      across(
+        all_of(chroma_raw_cols),
+        list(
+          lag5   = ~dplyr::lag(.x, n = 5L, default = dplyr::first(.x)),
+          lag20  = ~dplyr::lag(.x, n = 20L, default = dplyr::first(.x)),
+          roll5  = ~causal_roll_mean(.x, k = 5L),
+          roll20 = ~causal_roll_mean(.x, k = 20L)
+        ),
+        .names = "{.col}_{.fn}"
+      )
+    ) |>
+    ungroup()
+}
+
+all_features_df <- add_multi_scale_chroma(all_features_df)
+
+```
+
+
+```{r, echo=FALSE}
+
+# Strictly roll5 and roll20 for each of the 12 notes (no raw chroma_* snapshot)
+roll_only_cols <- c(
+  paste0("chroma_", pitch_classes, "_roll5"),
+  paste0("chroma_", pitch_classes, "_roll20")
+)
+
+roll_model_df <- all_features_df |>
+  filter(!is.na(chord), chord != "") |>
+  select(recording, player, t, frame_idx, root, quality, chord, all_of(roll_only_cols)) |>
+  drop_na(all_of(roll_only_cols))
+
+train_roll <- roll_model_df |>
+  filter(player != "05") |>
+  mutate(chord = factor(chord))
+
+test_roll <- roll_model_df |>
+  filter(player == "05") |>
+  mutate(chord_f = factor(chord, levels = levels(train_roll$chord))) |>
+  filter(!is.na(chord_f))
+
+set.seed(42)
+rf_roll_only <- ranger(
+  formula = chord ~ .,
+  data = train_roll |> select(chord, all_of(roll_only_cols)),
+  num.trees = 300,
+  importance = "impurity",
+  num.threads = max(1L, parallel::detectCores() - 1L)
+)
+
+print(rf_roll_only)
+
+pred_chord <- as.character(predict(rf_roll_only, data = test_roll)$predictions)
+true_chord <- as.character(test_roll$chord_f)
+
+pred_root <- sub(":.*$", "", pred_chord)
+true_root <- sub(":.*$", "", true_chord)
+
+cat(sprintf("Roll5 + Roll20 Exact Chord Acc (player 05): %.3f\n", mean(pred_chord == true_chord)))
+cat(sprintf("Roll5 + Roll20 Root-Only Acc  (player 05): %.3f\n", mean(pred_root  == true_root)))
+
+# Confusion matrix & frame-level diagnostic table for your shared-note / scale-distance checks
+chord_levels <- levels(train_roll$chord)
+conf_mat_roll <- table(
+  True = factor(true_chord, levels = chord_levels),
+  Predicted = factor(pred_chord, levels = chord_levels)
+)
+
+diag_df <- test_roll |>
+  mutate(
+    true_chord = true_chord,
+    pred_chord = pred_chord,
+    is_error   = true_chord != pred_chord
+  )
+
+
+
+```
+
+The model improved, although not as much as I expected it would.  Chord accuracy is now 56.4%.
+
+Because every predictor is now a rolling average of the past, the model "struggles" immediately after a chord change (where it is still predicting the old chord, based on previous sounds)
+
+```{r, echo=FALSE}
+
+# Build frame-level evaluation table from test_roll + rf_roll_only predictions
+trans_diag_df <- test_roll |>
+  mutate(
+    true_chord = as.character(chord_f),
+    pred_chord = as.character(pred_chord),
+    is_error   = true_chord != pred_chord
+  ) |>
+  group_by(recording) |>
+  arrange(frame_idx, .by_group = TRUE) |>
+  mutate(
+    prev_true_chord = dplyr::lag(true_chord),
+    # Mark frame 1 or any frame where true_chord differs from the prior frame
+    is_new_segment = row_number() == 1L | (true_chord != prev_true_chord),
+    seg_id         = cumsum(is_new_segment)
+  ) |>
+  group_by(recording, seg_id) |>
+  mutate(
+    # 0 = first frame of a new chord segment, 1 = next frame, etc.
+    frames_since_change = row_number() - 1L,
+    # Exclude row_number() == 1 of the recording if you only want mid-song transitions
+    is_mid_song_transition = is_new_segment & (row_number() > 1L)
+  ) |>
+  ungroup() |>
+  mutate(
+    transition_bucket = factor(
+      case_when(
+        frames_since_change <= 2L  ~ "0-2 frames (0.0-0.2s)",
+        frames_since_change <= 5L  ~ "3-5 frames (0.3-0.5s)",
+        frames_since_change <= 10L ~ "6-10 frames (0.6-1.0s)",
+        frames_since_change <= 20L ~ "11-20 frames (1.1-2.0s)",
+        TRUE                       ~ "21+ frames (2.1s+)"
+      ),
+      levels = c(
+        "0-2 frames (0.0-0.2s)",
+        "3-5 frames (0.3-0.5s)",
+        "6-10 frames (0.6-1.0s)",
+        "11-20 frames (1.1-2.0s)",
+        "21+ frames (2.1s+)"
+      )
+    )
+  )
+
+# 1. Error rate and share of all errors by post-transition window
+total_errs <- sum(trans_diag_df$is_error, na.rm = TRUE)
+
+bucket_summary <- trans_diag_df |>
+  group_by(transition_bucket) |>
+  summarise(
+    n_frames      = n(),
+    n_errors      = sum(is_error),
+    error_rate    = n_errors / n_frames,
+    pct_of_errors = 100 * n_errors / max(1L, total_errs),
+    .groups = "drop"
+  )
+
+print(bucket_summary)
+
+# 2. Plot error rate across post-transition windows
+ggplot(bucket_summary, aes(x = transition_bucket, y = error_rate)) +
+  geom_col(fill = "#3182bd") +
+  geom_text(
+    aes(label = sprintf("%.1f%%\n(n=%d)", 100 * error_rate, n_errors)),
+    vjust = -0.3,
+    size = 3
+  ) +
+  scale_y_continuous(
+    labels = scales::percent_format(accuracy = 1),
+    expand = expansion(mult = c(0, 0.18))
+  ) +
+  labs(
+    title = "rf_roll_only Error Rate by Time Since Chord Change (Held-Out Player 05)",
+    subtitle = "Comparing early post-change frames against settled chord frames",
+    x = "Frames Elapsed Since Chord Transition",
+    y = "Misclassification Rate"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1))
+
+
+```
+
+
+# Further directions
+
+## Chord recognition app
+
+I do think a chord recognition app seems like a very tractable problem.  I mentioned to a guitar playing friend that I'd like to record him playing a bunch of different chords and using it as a training set.  We didn't get around to it, and I didn't end up going down that road.  My test set was going to be every song snippet I could think of with isolated chords.  For example, Pachelbel's Canon has a part that is isolated chords; the introduction to "Impression that I Get" by the Mighty Might Bosstones is isolated chords, or intro to "Call Me Al" by Paul Simon.  
+
+(Mp3s of each are included; the relevant part of Pachelbel is 0:36).
+
+
+Here are spectograms from the "chord" section of Pachelbel's canon, as well as 8 measures from a more melodic section:
+
+
+```{r, echo=FALSE}
+
+#Example Spectograms from Pachelbel's Canon
+
+pachelbel <- readMP3("Pachelbel.mp3")
+
+# Sampling rate (double check it is the usual 44100 Hz)
+fs <- pachelbel@samp.rate
+#print(paste("Sampling Rate:", fs, "Hz"))
+
+# chord-only section
+start_sec <- 35
+duration_sec <- 14
+
+# Sample indices
+start_sample <- start_sec * fs
+end_sample <- (start_sec + duration_sec) * fs
+
+# Left and Right channels
+pc_left <- pachelbel@left[start_sample:end_sample]
+pc_right <- pachelbel@right[start_sample:end_sample]
+
+
+pc_chords <- Wave(left = pc_left, 
+                      right = pc_right, 
+                      bit = 16, 
+                      samp.rate = fs)
+
+
+# noodly section
+start_sec <- 134
+duration_sec <- 14
+
+# Sample indices
+start_sample <- start_sec * fs
+end_sample <- (start_sec + duration_sec) * fs
+
+# Left and Right channels
+pc_left <- pachelbel@left[start_sample:end_sample]
+pc_right <- pachelbel@right[start_sample:end_sample]
+
+
+pc_noodle <- Wave(left = pc_left, 
+                      right = pc_right, 
+                      bit = 16, 
+                      samp.rate = fs)
+
+
+rm(fs,start_sec,duration_sec,start_sample,end_sample,pc_left,pc_right,pachelbel)
+
+
+spectro(
+  pc_chords,
+  f = pc_chords@samp.rate,
+  wl = 4096,
+  wn = "hanning",
+  ovlp = 90,
+  flim = c(0, 1),
+  scale = TRUE,
+  grid = FALSE,
+  axisX=FALSE
+)
+
+```
+
+
+```{r, echo=FALSE}
+
+spectro(
+  pc_noodle,
+  f = pc_noodle@samp.rate,
+  wl = 4096,
+  wn = "hanning",
+  ovlp = 90,
+  flim = c(0, 1),
+  scale = TRUE,
+  grid = FALSE,
+  axisX=FALSE
+)
+
+
+```
+
+And here is the spectogram for the intro of "Impression that I get":
+
+
+```{r, echo=FALSE}
+
+# Impression that I get, spectogram of start
+
+bosstones <- readMP3("Bosstones.mp3")
+
+# Sampling rate (double check it is the usual 44100 Hz)
+fs <- bosstones@samp.rate
+#print(paste("Sampling Rate:", fs, "Hz"))
+
+# chord-only section
+start_sec <- 0
+duration_sec <- 5
+
+# Sample indices
+start_sample <- start_sec * fs
+end_sample <- (start_sec + duration_sec) * fs
+
+# Left and Right channels
+boss_left <- bosstones@left[start_sample:end_sample]
+boss_right <- bosstones@right[start_sample:end_sample]
+
+
+boss_chords <- Wave(left = boss_left, 
+                      right = boss_right, 
+                      bit = 16, 
+                      samp.rate = fs)
+
+
+spectro(
+  boss_chords,
+  f = boss_chords@samp.rate,
+  wl = 4096,
+  wn = "hanning",
+  ovlp = 90,
+  flim = c(0, 1.5),
+  scale = TRUE,
+  grid = FALSE,
+  axisX=FALSE
+)
+
+```
+
+
+I did wonder if I could bypass a training set altogether and just make a synthetic dictionary of chords.  Here was the idea:
+
+There are 12 notes.  To each of these, we assign a number, where A is 0, Bb is 1, and so forth. Notes repeat (A follows Ab), and we compute in mod 12.  That is, Ab + 1 = 11 + 1 = 0 = A.
+
+| Musical Note | Number ($n$) |
+|:---:|:---:|
+| A  | 0 |
+| Bb | 1 |
+| B  | 2 |
+| C  | 3 |
+| Db | 4 |
+| D  | 5 |
+| Eb | 6 |
+| E  | 7 |
+| F | 8 |
+| Gb | 9 |
+| G | 10 |
+| Ab | 11 |
+
+
+We can turn a major chord into the vector (0,4,7).  Recall for an A major we have
+
+![](piano2b.png){width=25%}
+
+
+But we can extend this idea to any other key.  We represent C major as follows:
+
+C=3 in our list.  "Major" is (0,4,7).  Thus C Major can be represented by 3 + (0,4,7) = (3,7,10).
+
+C=3, E=7, G=10.  These are the notes in a C Major chord.
+
+In this way we can create a data frame of chords:
+
+```{r,echo=FALSE}
+
+# Creates data frame of chords, with equal weight from each note in the chord
+
+notes <- c("A", "Bb", "B", "C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab")
+
+qualities <- list(
+  maj = c(0, 4, 7),
+  min = c(0, 3, 7),
+  dim = c(0, 3, 6),
+  #  aug = c(0, 4, 8),  #don't include; Aaug/Dbaug/Faug indistinguishable
+  sev = c(0, 4, 7,10),
+  maj7 = c(0, 4, 7,11),
+  min7 = c(0, 3, 7, 10),
+  #  dim7 = c(0, 3, 6, 9), #don't include; Adim7/Cdim7/Ebdim7/Gbdim7 indistinguishable from each other
+  half_dim7 = c(0, 3, 6, 10),
+  sus2= c(0, 2, 7),   
+  #  sus4= c(0, 5, 7), #Csus2 indistinguishable from Gsus4; keep only 1
+  add9= c(0, 4, 7, 2)
+  
+)
+
+# Start with an empty data frame: 1 chord column + 12 note columns
+chord_table <- data.frame(
+  chord = character(0),
+  setNames(rep(list(numeric(0)), 12), notes),
+  stringsAsFactors = FALSE
+)
+
+for (root_idx in 0:11) {
+  root_name <- notes[root_idx + 1]
+  
+  for (q_name in names(qualities)) {
+    intervals <- qualities[[q_name]]
+    
+    # Shift intervals by root and wrap around 12 (0..11)
+    active_pcs <- (root_idx + intervals) %% 12
+    
+    # Build a vector of 12 zeros, then give active notes equal share
+    row_vals <- numeric(12)
+    weight <- 1 / length(active_pcs)
+    row_vals[active_pcs + 1] <- weight
+    
+    # Add this chord as a new row
+    new_row <- data.frame(
+      chord = paste0(root_name, q_name),
+      t(row_vals),
+      stringsAsFactors = FALSE
+    )
+    names(new_row)[-1] <- notes
+    
+    chord_table <- rbind(chord_table, new_row)
+  }
+}
+
+rm(new_row,active_pcs,intervals,q_name,root_idx,root_name,row_vals,weight)
+
+head(chord_table,10)
+
+```
+
+I expected to be able to identify the chords in Impression that I Get by comparing the vector of predictors from the baseline model to the rows of this data frame.  I haven't gotten this to work however, although I didn't pursue it too far.
+
+
+## Chord transcription app
+
+I thought a transcription app could also be pretty workable with the following extensions.  Chord changes happen on the beat.  I'd like to subdivide each song clip not into .1 second frames, but into song beats.  This requires first identifying the beat.  I don't think this should be *too* hard, but it wound up harder than I expected.  If I had the song beats, I'd aggregate the spectrum note proportions by beat instead of by .1 second window.  And then I'd use 3 (aka 3*12=36) predictors: the current beat, the lag1 beat, and the future1 beat.  (This assumes you have the whole wav file at once, so you aren't worried about unfairly using future knowledge).
+
+Getting the beats wound up trickier than I expected.  You not only need to know the bpm (beats per minute), but you want to know *when* that beat starts.  To get the bpm, you'd need to use some autocorrelation.  I did this in the midterm project, and wound up getting that Slide has a bpm of 224.  The song is actually 112.  (This is good!  It means the algorithm was finding every drum-hit instead of every beat, but that's still workable).  But that isn't the same as figuring out where the beats actually start.
+
+Moreover, when I tried to apply the method to these song clips, it fell apart.  I suspect that is because a rock song has a lot going on (most especially the drum hits), whereas each of these songs was just a single guitarist playing pretty mellow guitar noodling.
+
+I tried applying the same code to some of the guitar wav files, and I got bpms that weren't at all in the ball park (or multiples of the ballpark) of correct.
+
+So I threw in the towel on that extension as well.
+
+
+
+
+
+
+
